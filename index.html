@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blood on the Clocktower — AI</title>
+<style>
+:root {
+  --bg0: #07070f; --bg1: #0b0b18; --bg2: #101022; --bg3: #161630;
+  --card: #1b1b34; --border: #262650; --border2: #333366;
+  --gold: #c8a848; --gold-b: #e8c860; --gold-d: #7a6028;
+  --blood: #8b1818; --sky: #3a78cc;
+  --text: #e0d8c4; --text-d: #686888;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: var(--bg0); color: var(--text);
+  font-family: 'Georgia','Times New Roman',serif;
+  min-height: 100vh; display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+}
+.container { text-align: center; max-width: 600px; padding: 40px 20px; }
+h1 { color: var(--gold); font-size: 2rem; margin-bottom: 8px; letter-spacing: .08em; }
+.sub { color: var(--text-d); font-size: .9rem; margin-bottom: 40px; }
+.cards { display: flex; gap: 20px; justify-content: center; flex-wrap: wrap; }
+.card {
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 12px; padding: 30px 28px; width: 240px;
+  text-decoration: none; color: var(--text);
+  transition: border-color .2s, transform .15s, box-shadow .2s;
+}
+.card:hover {
+  border-color: var(--gold-d); transform: translateY(-3px);
+  box-shadow: 0 8px 24px rgba(0,0,0,.4);
+}
+.card h2 { font-size: 1.1rem; margin-bottom: 8px; }
+.card p { font-size: .78rem; color: var(--text-d); line-height: 1.5; }
+.card .icon { font-size: 2rem; margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>⛪ Blood on the Clocktower</h1>
+  <p class="sub">AI Spectator Simulation</p>
+  <div class="cards">
+    <a href="/botc-ai.html" class="card">
+      <div class="icon">🎭</div>
+      <h2>Play Game</h2>
+      <p>Watch AI players scheme, accuse, and vote in a full Trouble Brewing simulation.</p>
+    </a>
+    <a href="/viewer.html" class="card">
+      <div class="icon">📜</div>
+      <h2>Log Viewer</h2>
+      <p>Review exported game logs with filtering, search, and player stats.</p>
+    </a>
+  </div>
+</div>
+</body>
+</html>

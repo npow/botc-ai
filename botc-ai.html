@@ -1,0 +1,2181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blood on the Clocktower — AI Spectator</title>
+<style>
+/* ============================================================
+   RULES REFERENCE (implemented in this file)
+   ─────────────────────────────────────────
+   Script: Trouble Brewing | 7 players | All AI | Spectator view
+
+   PLAYER COUNT BREAKDOWN (7 players):
+     Townsfolk: 5 | Outsiders: 0 | Minions: 1 | Demons: 1
+
+   ROLES IN PLAY (randomised each game):
+     Washerwoman  – 1st night: learn 2 players, one is a named Townsfolk
+     Empath       – each night: # of evil living neighbours
+     Fortune Teller – each night: pick 2 players, ≥1 Demon? (red herring possible)
+     Monk         – each night*: protect 1 player from Demon kill
+     Slayer       – once/game during day: publicly shoot 1 player, kills if Demon
+     Poisoner     – each night: poison 1 player (ability misfires tonight + next day)
+     Imp          – each night*: kill 1 player (* = not first night)
+
+   NIGHT ORDER:
+     First night:  Minion-Info(1) Demon-Info(2) Poisoner(3) Washerwoman(4) Empath(5) FT(6)
+     Other nights: Poisoner(1) Monk(2) Imp(3) Empath(4) FT(5)
+
+   DAY PHASE:
+     Morning announcements (round 1) → open discussion (round 2) →
+     private chats (1-2 sidebars) → nomination window → voting
+
+   WIN CONDITIONS:
+     Good:  The Imp is executed during the day
+     Evil:  Only 2 living players remain at the start of a day
+            OR all good players are dead
+
+   NOMINATION / EXECUTION RULES:
+     - Any living player may nominate once per day
+     - Each player may only be nominated once per day
+     - >50% of living players must vote YES to execute
+     - At most one execution per day (first to reach majority)
+
+   FORTUNE TELLER RED HERRING:
+     One randomly-chosen non-FT good player always pings YES to the FT.
+     This prevents FT from trivially finding the Demon.
+
+   POISON MECHANICS:
+     Poisoned players' abilities malfunction that night and the following day.
+     The Storyteller gives wrong information to poisoned players.
+   ============================================================ */
+
+:root {
+  --bg0: #07070f;
+  --bg1: #0b0b18;
+  --bg2: #101022;
+  --bg3: #161630;
+  --card: #1b1b34;
+  --card2: #1e1e3a;
+  --border: #262650;
+  --border2: #333366;
+  --gold: #c8a848;
+  --gold-b: #e8c860;
+  --gold-d: #7a6028;
+  --blood: #8b1818;
+  --blood-b: #dd2020;
+  --sky: #3a78cc;
+  --sky-d: #254e88;
+  --text: #e0d8c4;
+  --text-d: #686888;
+  --evil-c: #dd4444;
+  --good-c: #4488cc;
+  --whisper: #6a5a48;
+  --priv: #120e0a;
+}
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+body {
+  background: var(--bg0);
+  color: var(--text);
+  font-family: 'Georgia', 'Times New Roman', serif;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* ── HEADER ─────────────────────────────────────── */
+#hdr {
+  background: linear-gradient(180deg, #08061a 0%, var(--bg1) 100%);
+  border-bottom: 1px solid var(--border);
+  padding: 10px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  box-shadow: 0 2px 16px rgba(0,0,0,.6);
+  z-index: 10;
+}
+
+#hdr-title {
+  font-size: 1.05rem;
+  color: var(--gold);
+  letter-spacing: .12em;
+  text-shadow: 0 0 18px rgba(200,168,72,.35);
+}
+
+#phase-tag {
+  font-size: .78rem;
+  padding: 3px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--bg2);
+  transition: color .3s, border-color .3s;
+}
+#phase-tag.night { color: var(--sky); border-color: var(--sky-d); }
+#phase-tag.day   { color: var(--gold); border-color: var(--gold-d); }
+
+#ctrl {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: .75rem;
+  color: var(--text-d);
+}
+#ctrl button {
+  background: var(--bg3);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 3px 9px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-family: monospace;
+  font-size: .75rem;
+  transition: border-color .2s, color .2s;
+}
+#ctrl button:hover { border-color: var(--gold-d); color: var(--gold); }
+#ctrl button.on { border-color: var(--gold); color: var(--gold); background: rgba(200,168,72,.1); }
+
+/* ── LAYOUT ─────────────────────────────────────── */
+#body {
+  display: grid;
+  grid-template-columns: 260px 1fr 240px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ── PLAYER PANEL ────────────────────────────────── */
+#plist {
+  background: var(--bg1);
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+  padding: 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+#plist-hdr {
+  font-size: .62rem;
+  text-transform: uppercase;
+  letter-spacing: .1em;
+  color: var(--text-d);
+  padding: 0 4px 6px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 3px;
+}
+
+.pcard {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  position: relative;
+  overflow: hidden;
+  transition: border-color .3s;
+}
+.pcard.alive-card { }
+.pcard.dead-card  { opacity: .45; }
+.pcard.dead-card::after {
+  content: 'DEAD';
+  position: absolute; top: 50%; left: 50%;
+  transform: translate(-50%,-50%) rotate(-12deg);
+  font-size: .95rem; font-weight: bold;
+  color: var(--blood-b); opacity: .6;
+  letter-spacing: .12em; pointer-events: none;
+}
+.pcard.evil-card  { border-color: #3a1818; }
+.pcard.good-card  { border-color: #182038; }
+
+.pcard-name  { font-size: .88rem; font-weight: bold; color: var(--text); }
+.pcard-role  { font-size: .7rem; margin-top: 2px; display: flex; align-items: center; gap: 4px; }
+.pcard-role .ri { font-size: .85rem; }
+.pcard-role.townsfolk .rn { color: var(--good-c); }
+.pcard-role.minion    .rn { color: #cc6644; }
+.pcard-role.demon     .rn { color: var(--evil-c); }
+
+.pcard-claim { font-size: .65rem; color: var(--text-d); font-style: italic; margin-top: 3px; }
+
+.pcard-tags  { display: flex; gap: 3px; flex-wrap: wrap; margin-top: 5px; }
+.tag {
+  font-size: .58rem; padding: 1px 5px; border-radius: 3px; border: 1px solid;
+}
+.tag-poison   { color: #bb44ff; border-color: #5a1a88; background: rgba(90,20,140,.2); }
+.tag-protect  { color: #44ffaa; border-color: #1a9966; background: rgba(20,130,80,.2); }
+.tag-dead     { color: var(--text-d); border-color: var(--border); }
+
+.pcard-susp {
+  height: 2px; background: var(--bg2); border-radius: 2px; margin-top: 6px; overflow: hidden;
+}
+.pcard-susp-bar {
+  height: 100%;
+  background: linear-gradient(90deg, var(--blood), var(--blood-b));
+  border-radius: 2px;
+  transition: width .5s ease;
+}
+
+.pcard-dot {
+  position: absolute; top: 9px; right: 9px;
+  width: 7px; height: 7px; border-radius: 50%;
+  background: #44bb66;
+}
+.pcard.dead-card .pcard-dot { background: #662222; }
+
+/* ── EVENT LOG ────────────────────────────────────── */
+#logwrap {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg0);
+}
+
+#log-hdr {
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: .68rem;
+  color: var(--text-d);
+  background: var(--bg1);
+  flex-shrink: 0;
+}
+
+#log {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.le {
+  padding: 3px 7px;
+  border-radius: 4px;
+  font-size: .82rem;
+  line-height: 1.55;
+  border-left: 2px solid transparent;
+  animation: fadeUp .3s ease;
+}
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(3px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+.le.sys   { color: var(--text-d); font-style: italic; border-left-color: var(--border); background: rgba(255,255,255,.015); }
+.le.nhdr  { color: var(--sky);  border-left-color: var(--sky-d);  background: rgba(58,120,204,.07); font-size:.87rem; padding:7px 8px; margin:6px 0 2px; }
+.le.dhdr  { color: var(--gold); border-left-color: var(--gold-d); background: rgba(200,168,72,.07);  font-size:.87rem; padding:7px 8px; margin:6px 0 2px; }
+.le.death { color: #ff6655; border-left-color: var(--blood-b); background: rgba(139,24,24,.14); font-weight:bold; }
+.le.exec  { color: var(--gold-b); border-left-color: var(--gold); background: rgba(200,168,72,.11); font-weight:bold; padding:7px 8px; }
+.le.win   {
+  color: var(--gold-b); border-left-color: var(--gold);
+  background: rgba(200,168,72,.18);
+  font-weight: bold; font-size: 1rem; padding: 12px;
+  text-align: center; margin: 10px 0;
+  border: 1px solid var(--gold-d); border-radius: 6px;
+}
+.le.pub   { color: var(--text); border-left-color: var(--sky-d); }
+.le.pub .spk { font-weight: bold; color: #8abbe8; }
+.le.pub.evil-spk .spk { color: #e08888; }
+.le.priv  {
+  color: var(--whisper); font-style: italic;
+  background: var(--priv); border-left-color: #3a2a1a;
+  font-size: .77rem;
+}
+.le.ninfo { color: #7788bb; font-size: .77rem; background: rgba(40,60,120,.08); border-left-color: #2a3466; }
+.le.nom   { color: var(--gold); border-left-color: var(--gold-d); background: rgba(200,168,72,.07); }
+.le.vote  { font-size: .77rem; padding-left: 18px; color: var(--text-d); }
+.le.vote.yes { color: #66cc66; }
+.le.vote.no  { color: #cc6666; }
+.le.slayer { color: var(--gold-b); border-left-color: var(--gold); background: rgba(200,168,72,.14); font-weight: bold; padding: 7px 8px; }
+.le.spacer { height: 6px; border: none; padding: 0; }
+
+/* ── SIDEBAR ──────────────────────────────────────── */
+#side {
+  background: var(--bg1);
+  border-left: 1px solid var(--border);
+  overflow-y: auto;
+  padding: 10px;
+}
+
+.side-sec { margin-bottom: 14px; }
+.side-sec h3 {
+  font-size: .62rem; text-transform: uppercase; letter-spacing: .1em;
+  color: var(--text-d); padding-bottom: 4px; border-bottom: 1px solid var(--border); margin-bottom: 7px;
+}
+.srow {
+  display: flex; justify-content: space-between;
+  font-size: .77rem; padding: 2px 0;
+  border-bottom: 1px solid rgba(255,255,255,.025);
+}
+.srow .sl { color: var(--text-d); }
+.srow .sv { color: var(--text); font-weight: bold; }
+.srow .sv.evil { color: var(--evil-c); }
+.srow .sv.good { color: var(--good-c); }
+
+.rleg { font-size: .7rem; }
+.rl-row { display: flex; align-items: center; gap: 7px; padding: 2px 0; }
+.rl-icon { font-size: .82rem; }
+.rl-name { color: var(--text); }
+.rl-team { font-size: .62rem; color: var(--text-d); margin-left: auto; }
+.rl-team.townsfolk { color: var(--good-c); }
+.rl-team.minion    { color: #cc6644; }
+.rl-team.demon     { color: var(--evil-c); }
+
+.leg-row { display: flex; align-items: center; gap: 6px; font-size: .7rem; color: var(--text-d); padding: 2px 0; }
+.leg-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+
+/* ── WIN OVERLAY ─────────────────────────────────── */
+#woverlay {
+  display: none; position: fixed; inset: 0;
+  background: rgba(0,0,0,.88); z-index: 200;
+  align-items: center; justify-content: center;
+}
+#woverlay.show { display: flex; }
+#wbox {
+  background: var(--bg2); border: 2px solid var(--gold);
+  border-radius: 12px; padding: 36px 40px; text-align: center;
+  max-width: 460px; box-shadow: 0 0 60px rgba(200,168,72,.25), 0 0 80px rgba(0,0,0,.8);
+}
+#wbox h2 { color: var(--gold-b); font-size: 1.7rem; margin-bottom: 10px; }
+#wbox p  { color: var(--text); line-height: 1.65; font-size: .9rem; }
+#wbox button {
+  margin-top: 18px; background: var(--gold-d); border: 1px solid var(--gold);
+  color: var(--text); padding: 9px 22px; border-radius: 6px; cursor: pointer; font-size: .88rem;
+}
+#wbox button:hover { background: var(--gold); color: var(--bg0); }
+
+/* Scrollbar */
+::-webkit-scrollbar { width: 5px; }
+::-webkit-scrollbar-track  { background: var(--bg1); }
+::-webkit-scrollbar-thumb  { background: var(--border); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: var(--border2); }
+
+/* ── CONFIG MODAL ────────────────────────────────── */
+#cfg-overlay {
+  display: none; position: fixed; inset: 0;
+  background: rgba(0,0,0,.88); z-index: 300;
+  align-items: center; justify-content: center;
+}
+#cfg-overlay.show { display: flex; }
+#cfg-box {
+  background: var(--bg2); border: 1px solid var(--border2);
+  border-radius: 12px; padding: 28px 32px; min-width: 400px;
+  box-shadow: 0 0 40px rgba(0,0,0,.8);
+}
+#cfg-box h2 { color: var(--gold); font-size: 1.05rem; margin-bottom: 18px; letter-spacing: .06em; }
+.cfg-row { margin-bottom: 14px; }
+.cfg-row label {
+  display: block; font-size: .68rem; color: var(--text-d);
+  margin-bottom: 5px; text-transform: uppercase; letter-spacing: .08em;
+}
+.cfg-row input[type=text], .cfg-row input[type=password], .cfg-row select {
+  width: 100%; background: var(--bg3); border: 1px solid var(--border);
+  color: var(--text); padding: 7px 10px; border-radius: 5px; font-size: .82rem;
+  font-family: monospace; outline: none;
+}
+.cfg-row input[type=range] { width: 100%; accent-color: var(--gold); }
+.cfg-row input:focus, .cfg-row select:focus { border-color: var(--gold-d); }
+.cfg-row select { font-family: inherit; }
+.cfg-note { font-size: .65rem; color: var(--text-d); margin-top: 4px; line-height: 1.45; }
+.cfg-btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 20px; }
+.cfg-btns button {
+  background: var(--bg3); border: 1px solid var(--border);
+  color: var(--text); padding: 7px 16px; border-radius: 5px;
+  cursor: pointer; font-size: .82rem; font-family: inherit;
+}
+.cfg-btns button.primary { border-color: var(--gold-d); color: var(--gold); }
+.cfg-btns button:hover { border-color: var(--gold); color: var(--gold-b); }
+#cfg-model-rows { transition: opacity .2s; }
+#cfg-model-rows.dim { opacity: .4; pointer-events: none; }
+
+/* ── LOG FILTER BAR ──────────────────────────────── */
+#log-filters {
+  display: flex; gap: 4px; padding: 5px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg1); flex-wrap: wrap; align-items: center;
+  flex-shrink: 0;
+}
+#log-filters span { font-size: .65rem; color: var(--text-d); margin-right: 2px; }
+.lfbtn {
+  font-size: .65rem; padding: 2px 8px; border-radius: 3px;
+  border: 1px solid var(--border); background: var(--bg2);
+  color: var(--text-d); cursor: pointer; transition: all .15s;
+}
+.lfbtn.on { background: rgba(200,168,72,.12); border-color: var(--gold-d); color: var(--gold); }
+.lfbtn:hover { border-color: var(--border2); color: var(--text); }
+
+/* Filter active states */
+#log.f-night .le:not(.nhdr):not(.ninfo):not(.sys):not(.spacer) { display: none; }
+#log.f-day   .le:not(.dhdr):not(.pub):not(.sys):not(.spacer) { display: none; }
+#log.f-speech .le:not(.pub):not(.spacer) { display: none; }
+#log.f-vote   .le:not(.nom):not(.vote):not(.exec):not(.spacer) { display: none; }
+#log.f-private .le:not(.priv):not(.spacer) { display: none; }
+#log.f-death  .le:not(.death):not(.exec):not(.slayer):not(.spacer) { display: none; }
+
+/* LLM update flash */
+@keyframes llmFlash {
+  0%   { background: rgba(200,168,72,.12); }
+  100% { background: transparent; }
+}
+.le.llm-updated { animation: llmFlash 1.2s ease; }
+</style>
+</head>
+<body>
+
+<div id="hdr">
+  <div id="hdr-title">⛪ Blood on the Clocktower — AI Spectator</div>
+  <div id="phase-tag" class="night">Setting up…</div>
+  <div id="ctrl">
+    Speed:
+    <button id="s05" onclick="setSpeed(.5)">½×</button>
+    <button id="s1"  onclick="setSpeed(1)" class="on">1×</button>
+    <button id="s2"  onclick="setSpeed(2)">2×</button>
+    <button id="s4"  onclick="setSpeed(4)">4×</button>
+    <button id="pbtn" onclick="togglePause()">⏸ Pause</button>
+    <button onclick="restartGame()">↺ New Game</button>
+    <button onclick="exportLog()" title="Download game log as JSON">💾 Export Log</button>
+    <button onclick="openConfig()" title="Game configuration">⚙️ Config</button>
+    <a href="/viewer.html" style="color:var(--text-d);font-size:.72rem;text-decoration:none;padding:4px 8px;transition:color .2s" onmouseover="this.style.color='var(--gold)'" onmouseout="this.style.color='var(--text-d)'">📜 Log Viewer</a>
+    <a href="/" style="color:var(--text-d);font-size:.72rem;text-decoration:none;padding:4px 8px;transition:color .2s" onmouseover="this.style.color='var(--gold)'" onmouseout="this.style.color='var(--text-d)'">← Home</a>
+  </div>
+</div>
+
+<div id="body">
+  <div id="plist">
+    <div id="plist-hdr">Players — Spectator View (all roles visible)</div>
+  </div>
+
+  <div id="logwrap">
+    <div id="log-hdr">📜 Event Log <span style="color:var(--text-d);font-size:.65rem">— All events visible (spectator mode)</span></div>
+    <div id="log-filters">
+      <span>Filter:</span>
+      <button class="lfbtn on" data-f="all"     onclick="setLogFilter('all')">All</button>
+      <button class="lfbtn"    data-f="night"   onclick="setLogFilter('night')">🌙 Night</button>
+      <button class="lfbtn"    data-f="day"     onclick="setLogFilter('day')">☀️ Day</button>
+      <button class="lfbtn"    data-f="speech"  onclick="setLogFilter('speech')">💬 Speech</button>
+      <button class="lfbtn"    data-f="vote"    onclick="setLogFilter('vote')">🗳️ Votes</button>
+      <button class="lfbtn"    data-f="private" onclick="setLogFilter('private')">🤫 Private</button>
+      <button class="lfbtn"    data-f="death"   onclick="setLogFilter('death')">💀 Deaths</button>
+    </div>
+    <div id="log"></div>
+  </div>
+
+  <div id="side">
+    <div class="side-sec">
+      <h3>Game State</h3>
+      <div id="gstats"></div>
+    </div>
+    <div class="side-sec">
+      <h3>Roles in Play</h3>
+      <div class="rleg" id="rleg"></div>
+    </div>
+    <div class="side-sec">
+      <h3>Log Legend</h3>
+      <div>
+        <div class="leg-row"><div class="leg-dot" style="background:#3a78cc"></div> Night — private info</div>
+        <div class="leg-row"><div class="leg-dot" style="background:#c8a848"></div> Day announcement</div>
+        <div class="leg-row"><div class="leg-dot" style="background:#6a5a48"></div> Private conversation</div>
+        <div class="leg-row"><div class="leg-dot" style="background:#dd2020"></div> Death</div>
+        <div class="leg-row"><div class="leg-dot" style="background:#888"></div> Narration</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="woverlay">
+  <div id="wbox">
+    <h2 id="wtitle"></h2>
+    <p id="wtext"></p>
+    <button onclick="restartGame()">↺ Play Again</button>
+  </div>
+</div>
+
+<div id="cfg-overlay" onclick="if(event.target===this)closeConfig()">
+  <div id="cfg-box">
+    <h2>⚙️ Game Configuration</h2>
+    <div class="cfg-row">
+      <label>Player Count — <span id="cfg-pc-val">7</span> players</label>
+      <input type="range" id="cfg-players" min="5" max="7" value="7"
+             oninput="document.getElementById('cfg-pc-val').textContent=this.value">
+      <div class="cfg-note">5: 3 Townsfolk · 6: 4 Townsfolk · 7: 5 Townsfolk (all TF roles). Minion + Demon constant.</div>
+    </div>
+    <div class="cfg-row">
+      <label>AI Model</label>
+      <select id="cfg-model" onchange="updateApiRowVis()">
+        <option value="gpt-5.5">GPT 5-5</option>
+        <option value="template">Template (offline — no API needed)</option>
+        <option value="claude-sonnet-4-6">Claude Sonnet 4.6</option>
+        <option value="claude-haiku-4-5-20251001">Claude Haiku 4.5</option>
+        <option value="gpt-4o">GPT-4o</option>
+        <option value="gpt-4o-mini">GPT-4o-mini</option>
+      </select>
+      <div class="cfg-note">LLM models generate unique, emergent dialogue. Game plays at full speed with template text first; LLM lines arrive and update in-place.</div>
+    </div>
+    <div id="cfg-model-rows">
+      <div class="cfg-row">
+        <label>API Base URL</label>
+        <input type="text" id="cfg-apibase" placeholder="http://localhost:9123">
+        <div class="cfg-note">OpenAI-compatible endpoint (e.g. https://api.openai.com/v1)</div>
+      </div>
+      <div class="cfg-row">
+        <label>API Key</label>
+        <input type="password" id="cfg-apikey" placeholder="sk-...">
+      </div>
+    </div>
+    <div class="cfg-btns">
+      <button onclick="closeConfig()">Cancel</button>
+      <button class="primary" onclick="applyConfig()">Apply &amp; New Game</button>
+    </div>
+  </div>
+</div>
+
+<script>
+'use strict';
+// ============================================================
+//  CONFIG & LOG
+// ============================================================
+
+const CONFIG = {
+  playerCount: 7,
+  model: 'gpt-5.5',
+  apiBase: '',
+  apiKey: '',
+};
+
+let GAME_LOG = []; // structured log for export / log-viewer
+
+// ============================================================
+//  CONSTANTS
+// ============================================================
+
+const ROLES = {
+  washerwoman:   { name:'Washerwoman',    team:'townsfolk', icon:'🧺' },
+  empath:        { name:'Empath',         team:'townsfolk', icon:'🫀' },
+  fortuneteller: { name:'Fortune Teller', team:'townsfolk', icon:'🔮' },
+  monk:          { name:'Monk',           team:'townsfolk', icon:'🛡️' },
+  slayer:        { name:'Slayer',         team:'townsfolk', icon:'🏹' },
+  poisoner:      { name:'Poisoner',       team:'minion',    icon:'☠️' },
+  imp:           { name:'Imp',            team:'demon',     icon:'😈' },
+};
+
+// Dialogue templates indexed by [role_or_situation][personality_style]
+const T = {
+  ww_share: {
+    analytical:     (a,b,r) => `Washerwoman — either ${a} or ${b} is the ${r}, conditional on me not being poisoned, which I'd put at maybe 85%.`,
+    aggressive:     (a,b,r) => `Washerwoman. ${a} or ${b} is the ${r}. Hard first-night info, not hedging on it.`,
+    cautious:       (a,b,r) => `I'm the Washerwoman, or think I am — either ${a} or ${b} is the ${r}, but I can't rule out poison, so weight accordingly.`,
+    verbose:        (a,b,r) => `So I'm the Washerwoman — the Storyteller told me either ${a} or ${b} is the ${r}. Obviously I can't distinguish which, and there's a poison risk, but outside view this is probably true.`,
+    quiet:          (a,b,r) => `Washerwoman. ${a} or ${b} is the ${r}.`,
+    conspiratorial: (a,b,r) => `Key crux for Day 1: I'm the Washerwoman, either ${a} or ${b} is the ${r}. This should anchor everyone's model.`,
+    jovial:         (a,b,r) => `Washerwoman here! I'm like 85% confident either ${a} or ${b} is the ${r} — calibrated uncertainty and all that.`,
+  },
+  empath_share: {
+    analytical:     (n,l,r) => `Empath. Reading ${n} evil between ${l} and ${r} — I'm weighting this heavily but poison risk is real.`,
+    aggressive:     (n,l,r) => `I'm the Empath, ${n} evil between ${l} and ${r}. Strong update if you trust my read.`,
+    cautious:       (n,l,r) => `I'm the Empath and I'm getting ${n} evil between ${l} and ${r} — but if I'm poisoned this is noise, so, prior with uncertainty.`,
+    verbose:        (n,l,r) => `Empath here — I get a count of evil neighbours each night, currently ${n} between ${l} and ${r}. I've been updating across days but the poison risk means I can't be fully confident.`,
+    quiet:          (n,l,r) => `Empath. ${n} evil. ${l}, ${r}.`,
+    conspiratorial: (n,l,r) => `Update your models: I'm the Empath, reading ${n} evil between ${l} and ${r}.`,
+    jovial:         (n,l,r) => `Your friendly Empath here, clocking ${n} evil vibes from ${l} and ${r}! My model says that matters.`,
+  },
+  ft_share: {
+    analytical:     (a,b,r) => `Fortune Teller — checked ${a} and ${b}, got a ${r?'yes, so one of them is the Demon':'no, clean pair'}. Red herring risk exists but I'd still update on this.`,
+    aggressive:     (a,b,r) => `Fortune Teller. ${a} and ${b}: ${r?'YES. One of them is the Demon. Act on it.':'clean — neither is Demon.'}`,
+    cautious:       (a,b,r) => `Claiming Fortune Teller — I checked ${a} and ${b}, got ${r?'a yes, which could mean Demon or could be my red herring':'a no, so probably neither is Demon'}. I wouldn't put this above 70%.`,
+    verbose:        (a,b,r) => `Fortune Teller. Checked ${a} and ${b}, answer was ${r?'yes — at least one is the Demon':'no — neither is the Demon'}. My red herring risk lowers confidence but outside view this is still meaningful info.`,
+    quiet:          (a,b,r) => `FT. ${a}+${b}: ${r?'yes':'no'}.`,
+    conspiratorial: (a,b,r) => `Fortune Teller — held this because timing matters. Checked ${a} and ${b}: ${r?'YES, one is the Demon. This is the crux.':'no, clean.'}`,
+    jovial:         (a,b,r) => `Fortune Teller! Checked ${a} and ${b}, the market resolved ${r?'"YES demon detected" — spicy!':'"no demon" — boring but useful!'}`,
+  },
+  accuse: {
+    analytical:     (n,r) => `I'm like 65% on ${n} being evil. ${r}.`,
+    aggressive:     (n,r) => `My conviction on ${n} is high. ${r}. Not updating down easily.`,
+    cautious:       (n,r) => `I could be galaxy-brained here, but ${n} reads suspicious to me. ${r}.`,
+    verbose:        (n,r) => `I keep running the hypotheses and ${n} stays on top of my suspicion list. ${r}. Could be confirmation bias but outside view also points there.`,
+    quiet:          (n,r) => `${n} is sus. ${r}.`,
+    conspiratorial: (n,r) => `The crux is ${n}. ${r}. Everything else is downstream of that.`,
+    jovial:         (n,r) => `My model has ${n} as the most likely evil player! ${r}. Prove me wrong!`,
+  },
+  defend: {
+    analytical:     (a) => `${a}, I can steelman your suspicion of me but the model doesn't hold up — my role is internally consistent.`,
+    aggressive:     (a) => `I'm not evil. ${a}'s read on me is wrong and they should update.`,
+    cautious:       (a) => `I hear ${a}'s concern but I think they might be galaxy-brained here — I'm not evil, I promise.`,
+    verbose:        (a) => `Let me steelman ${a}'s point: yes it could look suspicious. But if you model what an evil player in my position would actually do, I don't think this is it.`,
+    quiet:          (a) => `Not evil. ${a} is off.`,
+    conspiratorial: (a) => `${a} pushing this hard is itself an update for me — feels like misdirection.`,
+    jovial:         (a) => `I love that ${a} is suspicious of me — great calibration — but completely wrong!`,
+  },
+  evil_claim: {
+    analytical:     (r) => `I'm the ${r}. Waited to hear others first — Bayesian, not deceptive.`,
+    aggressive:     (r) => `I'm the ${r}. Had high priors on staying quiet Day 1 but here we are.`,
+    cautious:       (r) => `I'm the ${r}. I wasn't sure if claiming early had positive expected value but transparency seems right.`,
+    verbose:        (r) => `I've been doing inside-view vs outside-view thinking on whether to claim early, and I'm the ${r}, so — there it is.`,
+    quiet:          (r) => `${r}.`,
+    conspiratorial: (r) => `Cards on the table — I'm the ${r}. I think claiming now is the correct move given what I've been tracking.`,
+    jovial:         (r) => `I'm the ${r}! The expected value of telling you this is positive, so, here!`,
+  },
+  misdirect: {
+    analytical:     (n,r) => `My posterior on ${n} being evil is pretty high. ${r}.`,
+    aggressive:     (n,r) => `Updating hard against ${n}. ${r}. I don't think they're town.`,
+    cautious:       (n,r) => `I keep circling back to ${n} and I'm not sure if I'm galaxy-brained or actually onto something. ${r}.`,
+    verbose:        (n,r) => `I've been trying to steelman ${n} and I just can't get there. ${r}. Outside view also points that way.`,
+    quiet:          (n,r) => `${n} is evil. ${r}.`,
+    conspiratorial: (n,r) => `The crux for me is ${n}. ${r}. I think this is what the evil team is counting on us missing.`,
+    jovial:         (n,r) => `My prediction market on ${n} being evil is trading at like 70%! ${r}!`,
+  },
+  vote_yes: {
+    analytical:     (n) => `Yes on ${n}. My credence on them being evil clears my execution threshold.`,
+    aggressive:     (n) => `Yes on ${n}. High conviction, not agonizing over this.`,
+    cautious:       (n) => `Voting yes on ${n}... my confidence isn't great but it's above 50%.`,
+    verbose:        (n) => `Voting yes on ${n}. The expected value of executing feels positive given my current model, even accounting for being wrong.`,
+    quiet:          (n) => `Yes.`,
+    conspiratorial: (n) => `Yes on ${n}. This is the correct update.`,
+    jovial:         (n) => `Yes! I'm like 70% on ${n} — worth the execution!`,
+  },
+  vote_no: {
+    analytical:     (n) => `No on ${n}. Credence too low to justify the execution cost.`,
+    aggressive:     (n) => `No — wrong target, weak argument.`,
+    cautious:       (n) => `No on ${n}. I'm not confident enough and the cost of executing a townsfolk is real.`,
+    verbose:        (n) => `Voting no on ${n}. The argument doesn't clear my bar and I'm worried about executing town on a gut read.`,
+    quiet:          (n) => `No.`,
+    conspiratorial: (n) => `No. This nomination feels like it's what the evil team wants.`,
+    jovial:         (n) => `No on ${n} — the Metaculus on this would be pretty low honestly!`,
+  },
+  idle: {
+    analytical:     ['The claims don\'t form a consistent world model — someone\'s either lying or poisoned.', 'There\'s a contradiction in the info we\'ve been given that nobody\'s flagged yet.', 'Who hasn\'t fully committed to a claim? That\'s what I\'m tracking.'],
+    aggressive:     ['Someone here is lying and I want to know who.', 'We have enough info to act — why aren\'t we nominating?', 'Stop hedging and tell me your actual read.'],
+    cautious:       ['I want to make sure I\'m not galaxy-brained before we vote.', 'Can we walk through everyone\'s claims once more? I keep second-guessing my model.', 'Something feels off and I can\'t tell if it\'s real or availability bias.'],
+    verbose:        ['I\'ve been running two hypotheses and I can\'t eliminate either yet — they have very different implications for who we nominate.', 'The poison risk is real and I think we\'re underweighting it in our models.', 'If I steelman the case for the Demon still being alive, it requires one of three people to be lying.'],
+    quiet:          ['Updating.', '…', 'Watching.'],
+    conspiratorial: ['The evil team has a plan and we\'re behind on modelling it.', 'Someone here knows more than they\'re letting on.', 'Look at who\'s been avoiding direct questions — that\'s the tell.'],
+    jovial:         ['One of us is literally trying to kill everyone and I find that very funny.', 'Love that we\'re all doing Bayesian reasoning about a murder game.', 'If I were evil I\'d probably say exactly this — acknowledge the meta and hope it reads as ironic.'],
+  },
+  react: {
+    analytical:     (n) => `Updating on ${n}'s claim — not fully committing yet but the outside view is it's probably true.`,
+    aggressive:     (n) => `${n}'s claim is noted. Decide if you trust it.`,
+    cautious:       (n) => `I want to believe ${n} but I'm holding some probability on it being wrong.`,
+    verbose:        (n) => `${n} just gave us either good info or a convincing lie. I'm around 70% it's genuine.`,
+    quiet:          (n) => `Thanks ${n}.`,
+    conspiratorial: (n) => `${n}'s claim is either the missing piece or a very deliberate misdirection.`,
+    jovial:         (n) => `${n} being forthcoming is great — my credence on them being town just went up!`,
+  },
+  react_named: {
+    analytical:     (n, r) => `${n} just named me — for what it's worth, I'm the ${r}, so that checks out.`,
+    aggressive:     (n, r) => `That's me ${n} named. I'm the ${r}, for the record.`,
+    cautious:       (n, r) => `Oh — ${n} mentioned me. I'm the ${r}, for whatever that's worth.`,
+    verbose:        (n, r) => `${n} named me in their claim, so I should confirm: I'm the ${r}. Wasn't hiding it, just waiting for the right moment.`,
+    quiet:          (n, r) => `I'm the ${r}.`,
+    conspiratorial: (n, r) => `${n} naming me is worth noting. I'm the ${r} — happy to have that verified.`,
+    jovial:         (n, r) => `${n} mentioned me! Confirming — I'm the ${r}.`,
+  },
+  deny_named: {
+    analytical:     (n, cr, ar) => `${n} named me as possibly ${cr} — I can confirm that's not me. I'm the ${ar}.`,
+    aggressive:     (n, cr, ar) => `I'm not the ${cr} ${n} is pointing at. I'm the ${ar}, for the record.`,
+    cautious:       (n, cr, ar) => `${n} named me but I'm not the ${cr} — I'm actually the ${ar}.`,
+    verbose:        (n, cr, ar) => `${n}'s claim named me as a possible ${cr} but that's not my role. I'm the ${ar} — worth cross-referencing.`,
+    quiet:          (n, cr, ar) => `Not the ${cr}. I'm the ${ar}.`,
+    conspiratorial: (n, cr, ar) => `${n} named me. Not the ${cr} — I'm the ${ar}. Interesting that they pointed at me.`,
+    jovial:         (n, cr, ar) => `${n} thinks I might be the ${cr}? I'm actually the ${ar} — but I get why the Washerwoman info is confusing!`,
+  },
+  respond_accused: {
+    analytical:     (n) => `${n}'s case against me doesn't hold up — I can steelman it and it still falls apart.`,
+    aggressive:     (n) => `${n} is wrong about me. My role is real and I have nothing to hide.`,
+    cautious:       (n) => `I hear ${n} but I promise I'm not evil — I can see why it looks that way though.`,
+    verbose:        (n) => `Let me engage with ${n}'s accusation seriously. The strongest version of their argument is... and here's why it still doesn't work: my claim is internally consistent.`,
+    quiet:          (n) => `${n}'s wrong.`,
+    conspiratorial: (n) => `${n} coming after me this hard is itself an update for me — feels like misdirection.`,
+    jovial:         (n) => `I love that ${n} suspects me — great reasoning, completely wrong conclusion!`,
+  },
+  bystander: {
+    analytical:     (a,t) => `I've been watching the ${a}–${t} exchange. ${t}'s response hasn't fully resolved my model.`,
+    aggressive:     (a,t) => `${a} is pressing ${t} hard. I want to hear ${t} be more specific.`,
+    cautious:       (a,t) => `I don't know if ${a}'s read on ${t} is right — I genuinely can't tell.`,
+    verbose:        (a,t) => `The ${a}–${t} dynamic is exactly the kind of thing I'd expect from either a legitimate accusation or a setup — one of them is off.`,
+    quiet:          (a,t) => `Watching ${a} and ${t}.`,
+    conspiratorial: (a,t) => `${a} pushing ${t} could be real suspicion or a deliberate setup. I'm not moving my model yet.`,
+    jovial:         (a,t) => `The ${a} vs ${t} discourse is exactly the kind of thing I live for. Someone's lying!`,
+  },
+  nom_speech: {
+    analytical:     (n) => `I'm nominating ${n} — my credence on them being evil is high enough to warrant a vote.`,
+    aggressive:     (n) => `Nominating ${n}. High conviction, not waiting.`,
+    cautious:       (n) => `I'm nominating ${n}... my model puts them as the most likely evil player, though I'm not certain.`,
+    verbose:        (n) => `Nominating ${n}. I've been going back and forth but the expected value of getting a vote on them is positive even if I'm wrong.`,
+    quiet:          (n) => `I nominate ${n}.`,
+    conspiratorial: (n) => `${n}. The crux of this game comes down to their role. I nominate them.`,
+    jovial:         (n) => `Nominating ${n}! My model says it's them and I'm going with the forecast!`,
+  },
+};
+
+const PERSONAS = [
+  { name:'Alice',  style:'analytical'     },
+  { name:'Bob',    style:'aggressive'     },
+  { name:'Carol',  style:'cautious'       },
+  { name:'Dan',    style:'verbose'        },
+  { name:'Eve',    style:'quiet'          },
+  { name:'Frank',  style:'conspiratorial' },
+  { name:'Grace',  style:'jovial'         },
+];
+
+// ============================================================
+//  UTILITIES
+// ============================================================
+
+function shuffle(a) {
+  const b = [...a];
+  for (let i = b.length-1; i > 0; i--) {
+    const j = 0|Math.random()*(i+1);
+    [b[i],b[j]] = [b[j],b[i]];
+  }
+  return b;
+}
+const rng  = a => a[0|Math.random()*a.length];
+const pick = (a,n) => shuffle(a).slice(0,n);
+const except = (a,...ids) => a.filter(x => !ids.includes(x));
+
+function applyT(tbl, style, args) {
+  const fn = tbl[style] || tbl['analytical'];
+  return typeof fn === 'function' ? fn(...args) : rng(fn);
+}
+
+// ============================================================
+//  LLM INTEGRATION
+// ============================================================
+
+async function callLLM(messages) {
+  const resp = await fetch(`${CONFIG.apiBase}/v1/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${CONFIG.apiKey}`,
+    },
+    body: JSON.stringify(Object.assign({
+      model: CONFIG.model,
+      messages,
+      max_tokens: 500,
+    }, CONFIG.model.startsWith('gpt-5') ? {} : { temperature: 0.9 })),
+  });
+  if (!resp.ok) throw new Error(`LLM HTTP ${resp.status}`);
+  const data = await resp.json();
+  return data.choices?.[0]?.message?.content?.trim() || null;
+}
+
+const PERSONALITY_DESCS = {
+  analytical:     'You reason out loud — probabilistic, self-correcting, willing to update publicly.',
+  aggressive:     'You are blunt and high-conviction. You push hard on your read and get impatient with wishy-washy people.',
+  cautious:       'You over-hedge everything. You are worried about being galaxy-brained. You qualify your own qualifications.',
+  verbose:        'You think out loud at length, consider multiple hypotheses, and occasionally catch yourself going down a rabbit hole.',
+  quiet:          'You say as little as possible — one tight sentence, no extras.',
+  conspiratorial: 'You speak like you are letting people in on the true crux that everyone else is missing.',
+  jovial:         'You keep it light — prediction markets are fun, murder games are fun, this is all fun.',
+};
+
+async function enhancePubLLM(p, templateText, g, domEl, logEntry) {
+  const roleInfo = ROLES[p.role];
+  const claims = g.players
+    .filter(x => x.publicClaim && x.id !== p.id)
+    .map(x => `${x.name} claims ${ROLES[x.publicClaim]?.name || x.publicClaim}`)
+    .join(', ');
+  const conflicts = g.players
+    .filter(x => x.publicClaim && x.id !== p.id && x.publicClaim === p.publicClaim)
+    .map(x => x.name);
+  const conflictNote = conflicts.length ? ` CONFLICT: ${conflicts.join(', ')} also claims your role!` : '';
+  // Use per-player "read since last spoke" context when available (lock-based discussion).
+  // Falls back to the global rolling buffer for morning claims / nominations.
+  const playerNewMsgs = p._pendingNewMsgs && p._pendingNewMsgs.length > 0
+    ? p._pendingNewMsgs
+    : (g.recentChat || []).slice(-6);
+  // The last entry is the template line we're about to replace; prior ones are context
+  const priorLines = playerNewMsgs.slice(0, -1).slice(-5);
+  const lastLine = priorLines[priorLines.length - 1];
+  const immediateContext = lastLine ? `\nThe person who just spoke: ${lastLine}` : '';
+  const olderLines = priorLines.slice(0, -1);
+  const olderBlock = olderLines.length ? `\nSince you last spoke:\n${olderLines.join('\n')}` : '';
+  const context = `Day ${g.day}. Alive: ${living(g).map(x=>x.name).join(', ')}.${claims ? ` Public claims so far: ${claims}.` : ''}${conflictNote}`;
+  const system = `You are ${p.name} playing Blood on the Clocktower. You are a rationalist — the kind of person who attends Manifest, follows prediction markets, reads LessWrong. You use probabilistic language naturally ("I'm like 70% on this", "updating toward", "my prior is", "outside view says"), you talk about cruxes, you steelman before you attack, you notice your own biases out loud. ${PERSONALITY_DESCS[p.style] || ''}
+ONE sentence only. No quotes. No narration. Speak in first person. Sound like a real person at a table, not a professor.
+CRITICAL: When someone just spoke (shown as "The person who just spoke"), you are responding directly to THEM. Name them. React to what they specifically said. A conversation where everyone ignores each other is bad roleplay.
+NEVER USE: "logically", "inconsistency", "elevated probability", "data points", "cross-referencing", "warrants", "utilizing", "in conclusion", "it is worth noting".
+Good examples of reacting directly:
+- "Wait, Alice just said Bob or Carol is the Monk — Bob, you claimed Soldier five seconds ago, which is it?"
+- "Updating on what Dan just said — if he's right, that means Eve's empath count doesn't add up."
+- "I hear Carol but that's exactly what I'd say if I were lying. 60/40 she's evil."
+- "Frank keeps dodging the specific question Grace asked — why hasn't anyone pressed that?"`;
+  const user = `${context}${olderBlock}${immediateContext}\nYour line (rewrite this in your voice, reacting to the above if relevant): "${templateText}"\nOne sentence. React to the last speaker if possible. Use their name.`;
+  const enhanced = await callLLM([
+    { role: 'system', content: system },
+    { role: 'user',   content: user },
+  ]);
+  if (!enhanced || !domEl?.isConnected) return;
+  const roleTag = `[${roleInfo.icon}${roleInfo.name}]`;
+  const newHtml = `<span class="spk">${p.name}</span> <span style="font-size:.68rem;color:var(--text-d)">${roleTag}</span> ${enhanced}`;
+  domEl.innerHTML = newHtml;
+  domEl.classList.add('llm-updated');
+  setTimeout(() => domEl.classList.remove('llm-updated'), 1400);
+  if (logEntry) { logEntry.html = newHtml; logEntry.text = enhanced; }
+}
+
+// ============================================================
+//  LOG EXPORT
+// ============================================================
+
+function exportLog() {
+  if (!G) return;
+  const data = {
+    meta: {
+      script: 'Trouble Brewing',
+      players: G.players.length,
+      winner: G.winner || 'in-progress',
+      winReason: G.winReason || '',
+      ftRedHerring: G.players[G.ftRH]?.name,
+      model: CONFIG.model,
+      exportedAt: new Date().toISOString(),
+    },
+    players: G.players.map(p => ({
+      id: p.id, name: p.name, role: p.role,
+      team: p.team, alive: p.alive, style: p.style,
+      suspScore: p.suspScore, publicClaim: p.publicClaim,
+    })),
+    events: GAME_LOG,
+  };
+  const json = JSON.stringify(data, null, 2);
+  const blob = new Blob([json], { type: 'application/json' });
+  const url  = URL.createObjectURL(blob);
+  const a    = document.createElement('a');
+  a.href     = url;
+  a.download = `botc-${new Date().toISOString().slice(0,19).replace(/[T:]/g,'-')}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+// ============================================================
+//  CONFIG MODAL
+// ============================================================
+
+function openConfig() {
+  document.getElementById('cfg-players').value = CONFIG.playerCount;
+  document.getElementById('cfg-pc-val').textContent = CONFIG.playerCount;
+  document.getElementById('cfg-model').value = CONFIG.model;
+  document.getElementById('cfg-apibase').value = CONFIG.apiBase;
+  document.getElementById('cfg-apikey').value = CONFIG.apiKey;
+  updateApiRowVis();
+  document.getElementById('cfg-overlay').classList.add('show');
+}
+function closeConfig() {
+  document.getElementById('cfg-overlay').classList.remove('show');
+}
+function updateApiRowVis() {
+  const isLLM = document.getElementById('cfg-model').value !== 'template';
+  document.getElementById('cfg-model-rows').classList.toggle('dim', !isLLM);
+}
+function applyConfig() {
+  CONFIG.playerCount = parseInt(document.getElementById('cfg-players').value, 10);
+  CONFIG.model       = document.getElementById('cfg-model').value;
+  CONFIG.apiBase     = document.getElementById('cfg-apibase').value.replace(/\/$/, '');
+  CONFIG.apiKey      = document.getElementById('cfg-apikey').value;
+  closeConfig();
+  restartGame();
+}
+
+// ============================================================
+//  LOG FILTER
+// ============================================================
+
+function setLogFilter(f) {
+  const log = document.getElementById('log');
+  log.className = (f === 'all') ? '' : `f-${f}`;
+  document.querySelectorAll('.lfbtn').forEach(b =>
+    b.classList.toggle('on', b.dataset.f === f)
+  );
+  log.scrollTop = log.scrollHeight;
+}
+
+// ============================================================
+//  SIMULATION QUEUE
+// ============================================================
+
+let Q = [];
+let SIM_SPEED = 1;
+let SIM_PAUSED = false;
+let SIM_TIMER = null;
+let SIM_RUNNING = false;
+
+function q(...items) { Q.push(...items); }
+function qd(ms)      { Q.push({ __ms: ms }); }
+function qfn(fn)     { Q.push(fn); }
+
+function startSim() {
+  if (SIM_TIMER) return;
+  tickSim();
+}
+
+function tickSim() {
+  if (SIM_PAUSED || Q.length === 0) {
+    SIM_TIMER = setTimeout(tickSim, 120);
+    return;
+  }
+  const item = Q.shift();
+  if (item && item.__ms !== undefined) {
+    SIM_TIMER = setTimeout(tickSim, item.__ms / SIM_SPEED);
+  } else {
+    if (typeof item === 'function') item();
+    renderAll();
+    SIM_TIMER = setTimeout(tickSim, 30 / SIM_SPEED);
+  }
+}
+
+// ============================================================
+//  GAME STATE
+// ============================================================
+
+let G = null; // current game state
+
+function mkGame() {
+  const n = Math.max(5, Math.min(7, CONFIG.playerCount));
+  const personas = shuffle(PERSONAS).slice(0, n);
+  // Townsfolk pool scaled by count: 5→3 TF, 6→4 TF, 7→5 TF; always 1 minion + 1 demon
+  const tfRoles = ['washerwoman','empath','fortuneteller','monk','slayer'].slice(0, n - 2);
+  const roleOrder = shuffle([...tfRoles, 'poisoner', 'imp']);
+
+  const players = personas.map((p, i) => ({
+    id: i,
+    name: p.name,
+    style: p.style,
+    role: roleOrder[i],
+    team: ROLES[roleOrder[i]].team,
+    alive: true,
+    poisoned: false,
+    protected: false,
+    slayerUsed: false,
+    publicClaim: null,
+    nightInfo: [],
+    suspScore: 0,  // community suspicion score 0-1
+    privSusp: {},  // this player's suspicions of others {id: 0-1}
+    knowsTeam: [], // ids of players whose team this player knows
+  }));
+
+  // Circular seating
+  players.forEach((p,i) => {
+    p.left  = (i - 1 + n) % n;
+    p.right = (i + 1) % n;
+  });
+
+  // Fortune Teller red herring: one non-FT good player always pings YES
+  const ftIdx = players.findIndex(p => p.role === 'fortuneteller');
+  const goodOthers = players.filter(p => p.id !== ftIdx && p.team === 'townsfolk');
+  const rh = rng(goodOthers);
+
+  // Evil team mutual knowledge
+  const impP    = players.find(p => p.role === 'imp');
+  const poisP   = players.find(p => p.role === 'poisoner');
+  impP.knowsTeam.push(poisP.id);
+  poisP.knowsTeam.push(impP.id);
+
+  return {
+    gameId: `botc-${Date.now()}-${Math.floor(Math.random()*10000)}`,
+    players,
+    day: 0,
+    night: 0,
+    phase: 'setup',
+    ftRH: rh.id,           // FT red herring id
+    nightKills: [],         // ids killed this night
+    nightPoisoned: null,
+    nightProtected: null,
+    nominations: [],        // [{nominator, target, yea, nay, executed}]
+    execToday: null,
+    winner: null,
+    winReason: '',
+    recentChat: [],         // rolling buffer of last 8 public statements for LLM context
+  };
+}
+
+function isEvil(p)  { return p.team === 'minion' || p.team === 'demon'; }
+function living(g)  { return g.players.filter(p => p.alive); }
+function evilLiving(g) { return living(g).filter(p => isEvil(p)); }
+function goodLiving(g) { return living(g).filter(p => !isEvil(p)); }
+
+// ============================================================
+//  LOG
+// ============================================================
+
+const LOG_EL = () => document.getElementById('log');
+
+function addLog(cls, html, meta = {}) {
+  const el = document.createElement('div');
+  el.className = `le ${cls}`;
+  el.innerHTML = html;
+  LOG_EL().appendChild(el);
+  LOG_EL().scrollTop = LOG_EL().scrollHeight;
+  GAME_LOG.push({ cls, html, text: html.replace(/<[^>]+>/g, ''),
+    phase: G?.phase || 'setup', day: G?.day || 0, ...meta });
+  return el; // returned for LLM progressive enhancement
+}
+function logSpacer() { addLog('spacer', ''); }
+
+// ============================================================
+//  NIGHT PHASE
+// ============================================================
+
+function doMinionsLearnDemon(g) {
+  const imp  = g.players.find(p => p.role === 'imp');
+  const pois = g.players.find(p => p.role === 'poisoner');
+  const allTF = Object.keys(ROLES).filter(r => ROLES[r].team === 'townsfolk');
+  const inPlay = g.players.map(p => p.role);
+  const bluffs = pick(except(allTF, ...inPlay), 3);
+  const bluffNames = bluffs.map(r => ROLES[r]?.name || r).join(', ');
+
+  pois.nightInfo.push({ night:g.night, type:'minion_info', demon:imp.id, bluffs });
+  imp.nightInfo.push({ night:g.night, type:'demon_info', minions:[pois.id], bluffs });
+
+  addLog('ninfo', `[Storyteller → <b>${pois.name}</b>] You are the Poisoner. <b>${imp.name}</b> is the Imp. You may bluff as: ${bluffNames}.`);
+  addLog('ninfo', `[Storyteller → <b>${imp.name}</b>] You are the Imp. <b>${pois.name}</b> is your Minion. You may bluff as: ${bluffNames}.`);
+}
+
+function doPoisoner(g) {
+  const pois = g.players.find(p => p.role === 'poisoner');
+  if (!pois.alive) return;
+
+  // Target priority: FT > Empath > Washerwoman > random
+  const priority = ['fortuneteller','empath','washerwoman'];
+  let target = null;
+  for (const r of priority) {
+    const t = g.players.find(p => p.alive && p.id !== pois.id && p.role === r);
+    if (t) { target = t; break; }
+  }
+  if (!target) {
+    const opts = g.players.filter(p => p.alive && p.id !== pois.id && !isEvil(p));
+    target = rng(opts) || rng(g.players.filter(p => p.alive && p.id !== pois.id));
+  }
+  if (!target) return;
+
+  g.players.forEach(p => { p.poisoned = false; });
+  target.poisoned = true;
+  g.nightPoisoned = target.id;
+
+  addLog('ninfo', `[Storyteller → <b>${pois.name}</b>] Choose someone to poison. You point at: <b>${target.name}</b>.`);
+  addLog('ninfo', `[Storyteller notes] <b>${target.name}</b> is poisoned. Their ability misfires tonight.`);
+}
+
+function doMonk(g) {
+  const monk = g.players.find(p => p.role === 'monk');
+  if (!monk || !monk.alive) return;
+
+  // Protect the most info-rich living non-monk player
+  const cands = g.players.filter(p => p.alive && p.id !== monk.id);
+  const infoRich = cands.filter(p => p.nightInfo.length > 0 && !isEvil(p));
+  const target = rng(infoRich.length ? infoRich : cands);
+  if (!target) return;
+
+  target.protected = true;
+  g.nightProtected = target.id;
+
+  addLog('ninfo', `[Storyteller → <b>${monk.name}</b>] Choose someone to protect. You point at: <b>${target.name}</b>.`);
+}
+
+function doImp(g) {
+  const imp = g.players.find(p => p.role === 'imp');
+  if (!imp || !imp.alive) return;
+
+  const cands = g.players.filter(p => p.alive && !isEvil(p) && p.id !== g.nightProtected);
+  if (cands.length === 0) {
+    const monkOwner = g.players.find(p => p.id === g.nightProtected);
+    if (monkOwner) {
+      addLog('ninfo', `[Storyteller → <b>${imp.name}</b>] Your target <b>${monkOwner.name}</b> is protected by the Monk. No kill tonight.`);
+      addLog('sys', `✨ The Monk\'s protection holds tonight. No one dies.`);
+    }
+    return;
+  }
+
+  // Score targets: FT > Slayer > Empath > Monk > Washerwoman > general
+  const roleScore = { fortuneteller:5, slayer:4, empath:3, monk:2, washerwoman:1 };
+  const scored = cands.map(p => ({
+    p, score: (roleScore[p.role]||0) + Math.random()*0.5 + p.suspScore*0.2
+  })).sort((a,b) => b.score-a.score);
+
+  const victim = scored[0].p;
+  g.nightKills.push(victim.id);
+  addLog('ninfo', `[Storyteller → <b>${imp.name}</b>] Choose someone to kill. You point at: <b>${victim.name}</b>.`);
+}
+
+function doWasherwoman(g) {
+  const ww = g.players.find(p => p.role === 'washerwoman');
+  if (!ww || !ww.alive) return;
+
+  if (ww.poisoned) {
+    const fakeRoles = ['empath','fortuneteller','monk','slayer'].filter(r => r !== 'washerwoman');
+    const fakeTF = rng(fakeRoles);
+    const pair = pick(g.players.filter(p => p.id !== ww.id), 2);
+    addLog('ninfo', `[Storyteller → <b>${ww.name}</b>] <i>(Poisoned — false info)</i> One of <b>${pair[0].name}</b> or <b>${pair[1].name}</b> is the ${ROLES[fakeTF].name}.`);
+    ww.nightInfo.push({ night:g.night, type:'washerwoman', p1:pair[0].id, p2:pair[1].id, role:ROLES[fakeTF].name, poisoned:true });
+    return;
+  }
+
+  const tfPlayers = g.players.filter(p => p.id !== ww.id && p.team === 'townsfolk' && p.alive);
+  const shown = rng(tfPlayers);
+  const decoys = g.players.filter(p => p.id !== ww.id && p.id !== shown.id);
+  const decoy  = rng(decoys);
+  const pair   = shuffle([shown, decoy]);
+
+  addLog('ninfo', `[Storyteller → <b>${ww.name}</b>] One of <b>${pair[0].name}</b> or <b>${pair[1].name}</b> is the ${ROLES[shown.role].name}.`);
+  ww.nightInfo.push({ night:g.night, type:'washerwoman', p1:pair[0].id, p2:pair[1].id, role:ROLES[shown.role].name, truthId:shown.id, poisoned:false });
+}
+
+function doEmpath(g) {
+  const emp = g.players.find(p => p.role === 'empath');
+  if (!emp || !emp.alive) return;
+
+  // Find living neighbors going left/right
+  let li = emp.left, ri = emp.right;
+  while (!g.players[li].alive && li !== emp.id) li = (li-1+g.players.length)%g.players.length;
+  while (!g.players[ri].alive && ri !== emp.id) ri = (ri+1)%g.players.length;
+  const lp = g.players[li], rp = g.players[ri];
+
+  const evilCount = [lp,rp].filter((p,i,arr) => p && p.id !== emp.id && (arr.indexOf(p)===i) && isEvil(p) && p.alive).length;
+
+  if (emp.poisoned) {
+    const wrong = evilCount === 0 ? 1 : 0;
+    addLog('ninfo', `[Storyteller → <b>${emp.name}</b>] <i>(Poisoned — false info)</i> You sense <b>${wrong}</b> evil neighbour${wrong!==1?'s':''}.`);
+    emp.nightInfo.push({ night:g.night, type:'empath', count:wrong, li:lp.id, ri:rp.id, poisoned:true });
+    return;
+  }
+
+  addLog('ninfo', `[Storyteller → <b>${emp.name}</b>] You sense <b>${evilCount}</b> evil neighbour${evilCount!==1?'s':''} (${lp.name} & ${rp.name}).`);
+  emp.nightInfo.push({ night:g.night, type:'empath', count:evilCount, li:lp.id, ri:rp.id, poisoned:false });
+
+  // Update suspicions
+  if (evilCount > 0) {
+    emp.privSusp[lp.id] = (emp.privSusp[lp.id]||0) + 0.35;
+    emp.privSusp[rp.id] = (emp.privSusp[rp.id]||0) + 0.35;
+  }
+}
+
+function doFT(g) {
+  const ft = g.players.find(p => p.role === 'fortuneteller');
+  if (!ft || !ft.alive) return;
+
+  // Pick 2: prefer most suspicious pair
+  const others = g.players.filter(p => p.alive && p.id !== ft.id);
+  others.sort((a,b) => (ft.privSusp[b.id]||0) - (ft.privSusp[a.id]||0));
+
+  const t1 = others[0] || others[0];
+  const t2 = others[1] || others[1];
+  if (!t1 || !t2) return;
+
+  const isDemon  = p => p.role === 'imp';
+  const isRH     = p => p.id === g.ftRH;
+  let result = isDemon(t1)||isDemon(t2)||isRH(t1)||isRH(t2);
+  if (ft.poisoned) result = !result;
+
+  addLog('ninfo', `[Storyteller → <b>${ft.name}</b>] You check <b>${t1.name}</b> and <b>${t2.name}</b>: ${result ? '☀️ <b>YES</b> — one of them IS the Demon' : '🌑 No — neither is the Demon'}.`);
+  ft.nightInfo.push({ night:g.night, type:'fortuneteller', t1:t1.id, t2:t2.id, result, poisoned:ft.poisoned });
+
+  if (result) {
+    ft.privSusp[t1.id] = (ft.privSusp[t1.id]||0) + 0.45;
+    ft.privSusp[t2.id] = (ft.privSusp[t2.id]||0) + 0.45;
+    t1.suspScore += 0.1;
+    t2.suspScore += 0.1;
+  }
+}
+
+// ============================================================
+//  SUSPICION PROPAGATION
+// ============================================================
+
+function propagateSuspicion(g) {
+  // Re-evaluate suspicion scores for all players based on everyone's private knowledge
+  g.players.forEach(target => {
+    let total = 0, count = 0;
+    g.players.forEach(p => {
+      if (p.id === target.id || !p.alive) return;
+      total += (p.privSusp[target.id]||0);
+      count++;
+    });
+    target.suspScore = count > 0 ? total/count : 0;
+  });
+}
+
+// ============================================================
+//  DIALOGUE GENERATION
+// ============================================================
+
+function speech(g, pid, situation, opts) {
+  const p = g.players[pid];
+  const s = p.style;
+
+  if (situation === 'share_info') {
+    const info = p.nightInfo[p.nightInfo.length-1];
+    if (!info) return null;
+    if (info.type === 'washerwoman') {
+      p.publicClaim = 'washerwoman';
+      return applyT(T.ww_share, s, [g.players[info.p1].name, g.players[info.p2].name, info.role]);
+    }
+    if (info.type === 'empath') {
+      p.publicClaim = 'empath';
+      return applyT(T.empath_share, s, [info.count, g.players[info.li].name, g.players[info.ri].name]);
+    }
+    if (info.type === 'fortuneteller') {
+      p.publicClaim = 'fortuneteller';
+      return applyT(T.ft_share, s, [g.players[info.t1].name, g.players[info.t2].name, info.result]);
+    }
+    return null;
+  }
+
+  if (situation === 'evil_claim') {
+    const info = p.nightInfo.find(i => i.type === 'minion_info' || i.type === 'demon_info');
+    const bluffs = info?.bluffs || [];
+    const unusedBluff = bluffs.find(r => !g.players.some(x => x.publicClaim === r));
+    const fallbacks = ['monk','slayer'];
+    const claim = unusedBluff || rng(fallbacks.filter(r => !g.players.some(x => x.publicClaim === r))) || rng(fallbacks);
+    p.publicClaim = claim;
+    return applyT(T.evil_claim, s, [ROLES[claim]?.name || claim]);
+  }
+
+  if (situation === 'accuse') {
+    const t = pickTarget(g, pid);
+    if (!t) return null;
+    const reason = makeReason(g, pid, t.id);
+    // Update suspicion
+    g.players.filter(x => x.alive && x.id !== pid).forEach(x => {
+      x.privSusp[t.id] = (x.privSusp[t.id]||0) + 0.05; // social contagion
+    });
+    return applyT(T.accuse, s, [t.name, reason]);
+  }
+
+  if (situation === 'misdirect') {
+    const innocents = g.players.filter(x => x.alive && x.id !== pid && !isEvil(x));
+    const t = rng(innocents);
+    if (!t) return null;
+    const reasons = [
+      `Their claims haven't been corroborated`,
+      `They've been deflecting from the real questions`,
+      `Their story has some inconsistencies`,
+      `They haven't contributed much useful information`,
+    ];
+    // Boost innocent target's suspicion
+    g.players.filter(x => x.alive).forEach(x => {
+      x.privSusp[t.id] = (x.privSusp[t.id]||0) + 0.08;
+    });
+    return applyT(T.misdirect, s, [t.name, rng(reasons)]);
+  }
+
+  if (situation === 'defend') {
+    const accs = g.players.filter(x => x.alive && x.id !== pid && (x.privSusp[pid]||0) > 0.4);
+    const acc = rng(accs) || rng(g.players.filter(x => x.alive && x.id !== pid));
+    return applyT(T.defend, s, [acc?.name || 'someone']);
+  }
+
+  if (situation === 'idle') {
+    const pool = T.idle[s] || T.idle.analytical;
+    return rng(pool);
+  }
+
+  // ── Reactive speech situations ────────────────────────────────
+
+  if (situation === 'react') {
+    // Briefly react to whoever just spoke — don't monologue, just acknowledge
+    const lastPid = g.lastSpeakerPid;
+    if (lastPid === undefined || lastPid === pid) return null;
+    const last = g.players[lastPid];
+    if (!last?.alive) return null;
+    return applyT(T.react, s, [last.name]);
+  }
+
+  if (situation === 'react_named') {
+    // Someone's claim named this player — they confirm or deny their role
+    const claimerName = (opts && opts.claimerName) || (g.lastSpeakerPid !== undefined ? g.players[g.lastSpeakerPid]?.name : 'someone');
+    const claimerRole = (opts && opts.claimedRole) || '?'; // what role was claimed (the WW-named role)
+    const myActualClaim = p.publicClaim;
+
+    if (myActualClaim && myActualClaim === claimerRole) {
+      // They are that role — confirm
+      return applyT(T.react_named, s, [claimerName, ROLES[myActualClaim]?.name || myActualClaim]);
+    }
+    if (!myActualClaim) {
+      // Reveal role now under pressure
+      const revealRole = isEvil(p) ? (p.nightInfo.find(i=>i.bluffs)?.[0] || 'Monk') : p.role;
+      if (!isEvil(p)) p.publicClaim = p.role;
+      return applyT(T.react_named, s, [claimerName, ROLES[revealRole]?.name || revealRole]);
+    }
+    // Their claim is something different — deny and point to their actual role
+    return applyT(T.deny_named, s, [claimerName, ROLES[claimerRole]?.name || claimerRole, ROLES[myActualClaim]?.name || myActualClaim]);
+  }
+
+  if (situation === 'respond_accused') {
+    // Someone just accused this player — they respond directly to the last speaker
+    const lastPid = g.lastSpeakerPid;
+    const accName = (lastPid !== undefined && lastPid !== pid) ? g.players[lastPid]?.name : 'that';
+    return applyT(T.respond_accused, s, [accName || 'that']);
+  }
+
+  if (situation === 'bystander') {
+    // Weigh in on an ongoing exchange between two other players
+    const accName = (opts && opts.accName) || g.lastAccuserName || 'someone';
+    const tgtName = (opts && opts.tgtName) || g.lastAccuseTargetName || 'them';
+    if (accName === tgtName) return null;
+    return applyT(T.bystander, s, [accName, tgtName]);
+  }
+
+  return null;
+}
+
+function pickTarget(g, pid) {
+  const p = g.players[pid];
+  if (isEvil(p)) {
+    // Evil: target an innocent with high info value or who is accusing evil
+    const innocents = g.players.filter(x => x.alive && x.id !== pid && !isEvil(x));
+    if (!innocents.length) return null;
+    // Prefer players accusing us
+    const accusers = innocents.filter(x => (x.privSusp[pid]||0) > 0.4 || (x.privSusp[p.knowsTeam[0]]||0) > 0.4);
+    if (accusers.length) return rng(accusers);
+    // Or highest-info player
+    const infoPlayers = innocents.filter(x => x.nightInfo.length > 0);
+    return rng(infoPlayers.length ? infoPlayers : innocents);
+  } else {
+    // Good: accuse most suspected player
+    const others = g.players.filter(x => x.alive && x.id !== pid).sort((a,b) => (p.privSusp[b.id]||0)-(p.privSusp[a.id]||0));
+    if (!others.length) return null;
+    const top = others[0];
+    if ((p.privSusp[top.id]||0) < 0.15) return null;
+    return top;
+  }
+}
+
+function makeReason(g, pid, tid) {
+  const p = g.players[pid];
+  const t = g.players[tid];
+  const reasons = [];
+
+  // FT positive on them
+  const ftHit = p.nightInfo.find(i => i.type==='fortuneteller' && i.result && (i.t1===tid||i.t2===tid));
+  if (ftHit) {
+    const other = g.players[ftHit.t1===tid?ftHit.t2:ftHit.t1].name;
+    reasons.push(`My Fortune Teller check on ${t.name} and ${other} came back YES`);
+  }
+  // Empath detection
+  const empHit = p.nightInfo.find(i => i.type==='empath' && i.count>0 && (i.li===tid||i.ri===tid));
+  if (empHit) reasons.push(`My Empath ability is pointing in ${t.name}'s direction`);
+  // Claim conflict
+  if (t.publicClaim) {
+    const conflict = g.players.find(x => x.id !== tid && x.publicClaim === t.publicClaim);
+    if (conflict) reasons.push(`Both ${t.name} and ${conflict.name} are claiming ${ROLES[t.publicClaim]?.name||t.publicClaim}`);
+  }
+  if (!reasons.length) reasons.push(rng([
+    `their behavior has been evasive`,
+    `their information has been suspiciously convenient`,
+    `their claims don't fully check out`,
+    `something about their story feels off`,
+  ]));
+  return rng(reasons);
+}
+
+// ============================================================
+//  WIN CHECK
+// ============================================================
+
+// Good win only: call anywhere (Slayer shot, day execution, or morning)
+function checkGoodWin(g) {
+  const imp = g.players.find(p => p.role === 'imp');
+  if (!imp.alive) return { w:'good', reason:'The Imp is dead! The good team wins!' };
+  return null;
+}
+// Evil win by attrition: call ONLY at morning after deaths are applied
+function checkEvilWin(g) {
+  const alive = living(g).length;
+  if (alive <= 2) return { w:'evil', reason:`Only ${alive} players remain alive at dawn. Evil wins!` };
+  return null;
+}
+// Convenience: checks both
+function checkWin(g) { return checkGoodWin(g); }
+
+// ============================================================
+//  PHASE BUILDERS  (push actions to Q)
+// ============================================================
+
+function queueNight(g) {
+  qfn(() => {
+    g.night++;
+    g.phase = 'night';
+    g.nightKills = [];
+    g.nightPoisoned = null;
+    g.nightProtected = null;
+    g.players.forEach(p => { p.poisoned = false; p.protected = false; });
+    document.getElementById('phase-tag').textContent = `Night ${g.night}`;
+    document.getElementById('phase-tag').className = 'night';
+    logSpacer();
+    addLog('nhdr', `🌙 Night ${g.night} — The town drifts to sleep…`);
+    autoSaveGame(g); // save on each night start so viewer always has data
+  });
+  qd(700);
+  qfn(() => addLog('sys', 'The Storyteller begins waking players one by one…'));
+  qd(600);
+
+  if (g.night === 1) {
+    // First night
+    qfn(() => { addLog('sys', '◆ Minion & Demon information phase'); doMinionsLearnDemon(g); });
+    qd(800);
+    qfn(() => { addLog('sys', '◆ Poisoner wakes'); doPoisoner(g); });
+    qd(700);
+    qfn(() => { addLog('sys', '◆ Washerwoman wakes'); doWasherwoman(g); });
+    qd(700);
+    qfn(() => { addLog('sys', '◆ Empath wakes'); doEmpath(g); });
+    qd(700);
+    qfn(() => { addLog('sys', '◆ Fortune Teller wakes'); doFT(g); });
+    qd(800);
+  } else {
+    qfn(() => { addLog('sys', '◆ Poisoner wakes'); doPoisoner(g); });
+    qd(700);
+    qfn(() => { addLog('sys', '◆ Monk wakes'); doMonk(g); });
+    qd(700);
+    qfn(() => { addLog('sys', '◆ Imp wakes'); doImp(g); });
+    qd(700);
+    qfn(() => { addLog('sys', '◆ Empath wakes'); doEmpath(g); });
+    qd(700);
+    qfn(() => { addLog('sys', '◆ Fortune Teller wakes'); doFT(g); });
+    qd(800);
+  }
+
+  qfn(() => queueMorning(g));
+}
+
+function queueMorning(g) {
+  qfn(() => {
+    g.phase = 'day_start';
+    g.day = g.night;
+    g.nominations = [];
+    g.execToday = null;
+
+    propagateSuspicion(g);
+
+    const kills = [...g.nightKills];
+    logSpacer();
+
+    if (kills.length === 0) {
+      addLog('dhdr', `☀️ Day ${g.day} — Dawn breaks. Miraculously, no one died last night.`);
+    } else {
+      kills.forEach(id => {
+        g.players[id].alive = false;
+        addLog('death', `💀 ${g.players[id].name} was found dead! [${ROLES[g.players[id].role].name}]`);
+      });
+      addLog('dhdr', `☀️ Day ${g.day} — Dawn breaks over the town.`);
+    }
+
+    // Morning win checks (evil-attrition first, then good for safety)
+    const evilWin = checkEvilWin(g);
+    if (evilWin) { endGame(g, evilWin); return; }
+    const goodWin = checkGoodWin(g);
+    if (goodWin) { endGame(g, goodWin); return; }
+
+    g.phase = 'day';
+    document.getElementById('phase-tag').textContent = `Day ${g.day}`;
+    document.getElementById('phase-tag').className = 'day';
+    addLog('sys', 'Survivors gather in the square…');
+  });
+  qd(900);
+  qfn(() => queueDay(g));
+}
+
+// ============================================================
+//  DAY CONVERSATION HELPERS
+// ============================================================
+
+function getClaimReactor(g, claimerPid) {
+  const claimer = g.players[claimerPid];
+  const info = claimer.nightInfo[claimer.nightInfo.length - 1];
+  // WW names two players — one of them should react
+  if (info && info.type === 'washerwoman') {
+    const named = [g.players[info.p1], g.players[info.p2]].filter(p => p && p.alive && p.id !== claimerPid);
+    if (named.length) return rng(named);
+  }
+  // Skeptics with high suspicion of claimer
+  const skeptics = living(g).filter(p => p.id !== claimerPid && (p.privSusp[claimerPid]||0) > 0.2);
+  if (skeptics.length) return rng(skeptics);
+  // Anyone else alive
+  const others = living(g).filter(p => p.id !== claimerPid);
+  return others.length ? rng(others) : null;
+}
+
+function pickAccuserAndTarget(g, usedPids) {
+  const alive = living(g);
+  if (alive.length < 2) return null;
+  // Target = player with highest average suspicion
+  const targets = alive.slice().sort((a, b) => {
+    const avgA = alive.reduce((s, x) => s + (x.privSusp[a.id]||0), 0);
+    const avgB = alive.reduce((s, x) => s + (x.privSusp[b.id]||0), 0);
+    return avgB - avgA;
+  });
+  const tgt = targets.find(t => !usedPids.includes(t.id));
+  if (!tgt) return null;
+  // Accuser = someone who actually suspects the target
+  const accusers = alive.filter(p => p.id !== tgt.id && !usedPids.includes(p.id) && (p.privSusp[tgt.id]||0) > 0.1);
+  if (!accusers.length) return null;
+  const acc = rng(accusers);
+  return { accPid: acc.id, tgtPid: tgt.id };
+}
+
+// ============================================================
+//  DAY PHASE
+// ============================================================
+
+function queueDay(g) {
+  // Checkpoint-save at start of each day so the viewer always has something
+  qfn(() => autoSaveGame(g));
+
+  // ── PHASE 1: Morning claims with immediate reactions ─────
+  // Only players with fresh night info or unclaimed evil speak in morning.
+  // Each claim is immediately followed by a named reaction — not a new monologue.
+  const claimers = shuffle(living(g).filter(p =>
+    (p.nightInfo.length > 0 && !p.publicClaim) ||
+    (isEvil(p) && !p.publicClaim)
+  ));
+
+  if (claimers.length) {
+    qfn(() => addLog('sys', '— Claims —'));
+    qd(300);
+  }
+
+  claimers.forEach(claimer => {
+    qfn(() => {
+      if (!claimer.alive) return;
+      let text = null;
+      if (isEvil(claimer)) {
+        text = speech(g, claimer.id, 'evil_claim');
+      } else {
+        text = speech(g, claimer.id, 'share_info');
+        // Passive roles that haven't claimed yet
+        if (!text && claimer.role === 'slayer' && !claimer.publicClaim) {
+          claimer.publicClaim = 'slayer';
+          text = applyT(T.evil_claim, claimer.style, ['Slayer']);
+        }
+        if (!text && claimer.role === 'monk' && !claimer.publicClaim) {
+          claimer.publicClaim = 'monk';
+          text = applyT(T.evil_claim, claimer.style, ['Monk']);
+        }
+      }
+      if (text) addPub(g, claimer.id, text);
+    });
+    qd(700);
+
+    // Immediate reaction from a named/relevant player
+    qfn(() => {
+      if (!claimer.alive || g.winner) return;
+      const reactor = getClaimReactor(g, claimer.id);
+      if (!reactor || !reactor.alive) return;
+      const info = claimer.nightInfo[claimer.nightInfo.length - 1];
+      let text;
+      // If this player was named in a WW claim, they respond specifically
+      if (info && info.type === 'washerwoman' && (reactor.id === info.p1 || reactor.id === info.p2)) {
+        text = speech(g, reactor.id, 'react_named', { claimerName: claimer.name, claimedRole: info.role });
+      } else {
+        text = speech(g, reactor.id, 'react');
+      }
+      if (text) addPub(g, reactor.id, text);
+    });
+    qd(600);
+  });
+
+  // ── PHASE 2: Organic lock-based discussion ─────────────────────
+  // At each utterance slot every living player decides whether to speak.
+  // The highest-urgency player wins the lock, reads all new messages since
+  // they last spoke, then generates a line with that fresh context.
+  qd(400);
+  qfn(() => { if (!g.winner) addLog('sys', '— Open Discussion —'); });
+  qd(300);
+
+  // Snapshot each player's read position at the start of discussion
+  qfn(() => {
+    const chatLen = (g.recentChat || []).length;
+    living(g).forEach(p => { p._lastReadIdx = chatLen; });
+    g._discLowEnergyStreak = 0;
+    g._discDone = false;
+  });
+
+  // Hard cap — natural exhaustion exit (below) fires first in most games
+  const MAX_DISC = living(g).length * 4;
+
+  for (let _i = 0; _i < MAX_DISC; _i++) {
+    qfn(() => {
+      if (g.winner || g._discDone) return;
+      const alive = living(g);
+      if (alive.length < 2) return;
+
+      const chat = g.recentChat || [];
+
+      // Score every living player's desire to speak.
+      // baseUrgency is deterministic (no noise) — used to detect conversation exhaustion.
+      const candidates = alive.map(p => {
+        const newMsgs = chat.slice(p._lastReadIdx ?? 0);
+        const mentioned = newMsgs.some(l => !l.startsWith(p.name + ':') && l.includes(p.name));
+
+        const topSusp = alive
+          .filter(x => x.id !== p.id)
+          .sort((a, b) => (p.privSusp[b.id]||0) - (p.privSusp[a.id]||0))[0];
+        const topSuspScore = topSusp ? (p.privSusp[topSusp.id]||0) : 0;
+
+        const hasInfo = p.nightInfo.length > 0 && !p.publicClaim;
+
+        let baseUrgency = 0.1;
+        if (mentioned)          baseUrgency += 0.6;
+        if (topSuspScore > 0.3) baseUrgency += topSuspScore * 0.5;
+        if (isEvil(p))          baseUrgency += 0.15;
+        if (hasInfo)            baseUrgency += 0.3;
+        if (newMsgs.length > 0) baseUrgency += 0.1;
+        const urgency = (p.id === g.lastSpeakerPid)
+          ? baseUrgency * 0.08
+          : baseUrgency + Math.random() * 0.25;
+
+        return { p, urgency, baseUrgency, newMsgs, mentioned, topSusp, topSuspScore };
+      });
+
+      // Natural exhaustion: if nobody has genuine energy, the conversation winds down.
+      // Genuine energy = base urgency > 0.25 for at least one player who isn't the last speaker.
+      const peakBase = candidates
+        .filter(c => c.p.id !== g.lastSpeakerPid)
+        .reduce((max, c) => Math.max(max, c.baseUrgency), 0);
+      if (peakBase < 0.25) {
+        g._discLowEnergyStreak = (g._discLowEnergyStreak || 0) + 1;
+        if (g._discLowEnergyStreak >= 2) {
+          g._discDone = true;
+          addLog('sys', '— Discussion winds down. Moving to nominations. —');
+          return;
+        }
+      } else {
+        g._discLowEnergyStreak = 0;
+      }
+
+      // Weighted random pick from top-3 by urgency (includes noise)
+      candidates.sort((a, b) => b.urgency - a.urgency);
+      const pool = candidates.slice(0, 3);
+      const totalW = pool.reduce((s, c) => s + c.urgency, 0);
+      let r = Math.random() * totalW;
+      let chosen = pool[0];
+      for (const c of pool) { r -= c.urgency; if (r <= 0) { chosen = c; break; } }
+
+      const { p, newMsgs, mentioned, topSusp, topSuspScore } = chosen;
+
+      // Player "acquires the lock" — record full unread context as their read window
+      p._pendingNewMsgs = [...newMsgs];  // snapshot for LLM context in addPub
+      p._lastReadIdx = chat.length;       // mark as read
+
+      // Decide what to say based on what was said since they last spoke
+      propagateSuspicion(g);
+      let stype;
+      const prevLastSpeaker = g.lastSpeakerPid;
+      g.lastSpeakerPid = p.id;
+
+      if (mentioned) {
+        // Someone spoke about this player — respond to the last one who mentioned them
+        const mentionerLine = [...newMsgs].reverse().find(l => !l.startsWith(p.name + ':') && l.includes(p.name));
+        if (mentionerLine) {
+          // Extract mentioner name and set as lastSpeakerPid for 'react'/'respond_accused'
+          const mentioner = alive.find(x => x.id !== p.id && mentionerLine.startsWith(x.name + ':'));
+          if (mentioner) g.lastSpeakerPid = mentioner.id; // react will reference them
+          stype = 'respond_accused';
+        } else {
+          stype = 'react';
+        }
+      } else if (topSuspScore > 0.35) {
+        if (isEvil(p) && Math.random() > 0.45) {
+          stype = 'misdirect';
+        } else {
+          stype = 'accuse';
+          g.lastAccuserName = p.name;
+          g.lastAccuseTargetName = topSusp.name;
+        }
+        g.lastSpeakerPid = p.id; // we set it for react; reset for accuse context
+      } else if (newMsgs.length >= 2) {
+        // Chime in as bystander — find the two most recently mentioned players
+        const names = alive.map(x => x.name);
+        const mentioned2 = [...newMsgs].reverse()
+          .flatMap(l => names.filter(n => l.includes(n) && !l.startsWith(n + ':')));
+        const deduped = [...new Set(mentioned2)].slice(0, 2);
+        if (deduped.length >= 2) {
+          g.lastAccuserName = deduped[0];
+          g.lastAccuseTargetName = deduped[1];
+          stype = 'bystander';
+        } else {
+          stype = 'idle';
+        }
+      } else {
+        stype = 'idle';
+      }
+
+      const text = speech(g, p.id, stype);
+      if (text) {
+        addPub(g, p.id, text);
+        // addPub updates g.lastSpeakerPid and g.recentChat, which is correct
+      }
+      // Clear pending context after use
+      delete p._pendingNewMsgs;
+    });
+    qd(750);
+  }
+
+  // ── Private chats ────────────────────────────────────────
+  qd(500);
+  qfn(() => addLog('sys', '— Private consultations —'));
+  qd(300);
+
+  // Build 1-2 chat pairs now; players are checked alive at execute time
+  const chatPairs = (() => {
+    const alive = living(g);
+    if (alive.length < 2) return [];
+    const n = g.day === 1 ? 1 : (Math.random() < 0.55 ? 2 : 1);
+    const shuf = shuffle(alive);
+    return Array.from({ length: Math.min(n, Math.floor(shuf.length / 2)) }, (_, i) =>
+      [shuf[i * 2].id, shuf[i * 2 + 1].id]
+    );
+  })();
+
+  chatPairs.forEach(([p1id, p2id]) => {
+    qfn(() => {
+      if (!g.players[p1id].alive || !g.players[p2id].alive) return;
+      addLog('sys', `${g.players[p1id].name} pulls ${g.players[p2id].name} aside for a private word…`);
+    });
+    qd(300);
+    qfn(() => {
+      if (!g.players[p1id].alive || !g.players[p2id].alive) return;
+      buildPrivateChat(g, p1id, p2id).forEach(c => {
+        addLog('priv', `🤫 [${g.players[c.pid].name} → ${c.to}]: "${c.text}"`);
+      });
+    });
+    qd(500);
+  });
+
+  // ── Slayer window ─────────────────────────────────────────
+  qd(400);
+  qfn(() => {
+    if (g.winner) return;
+    const slayer = g.players.find(p => p.role === 'slayer' && p.alive && !p.slayerUsed);
+    if (!slayer) return;
+    const topSusp = g.players
+      .filter(p => p.alive && p.id !== slayer.id)
+      .sort((a, b) => (slayer.privSusp[b.id] || 0) - (slayer.privSusp[a.id] || 0))[0];
+    if (!topSusp) return;
+    const conf = slayer.privSusp[topSusp.id] || 0;
+    if (conf > 0.65 || (g.day >= 3 && conf > 0.4)) {
+      slayer.slayerUsed = true;
+      addLog('slayer', `🏹 <b>${slayer.name}</b>: "I'm the Slayer — I'm shooting <b>${topSusp.name}</b>!"`);
+      if (topSusp.role === 'imp') {
+        topSusp.alive = false;
+        addLog('slayer', `💥 <b>${topSusp.name}</b> collapses! They were the Imp! Good wins!`);
+        const win = checkWin(g);
+        if (win) endGame(g, win);
+      } else {
+        addLog('sys', `…nothing happens. ${topSusp.name} is not the Demon. The Slayer's power is spent.`);
+      }
+    }
+  });
+
+  qd(400);
+  queueNominations(g);
+}
+
+
+function buildPrivateChat(g, p1id, p2id) {
+  const p1 = g.players[p1id], p2 = g.players[p2id];
+  const p1evil = isEvil(p1), p2evil = isEvil(p2);
+  const chats = [];
+
+  const infoText = (p) => {
+    const info = p.nightInfo[p.nightInfo.length-1];
+    if (!info) return null;
+    if (info.type==='empath') {
+      return `I'm the Empath. I'm getting ${info.count} evil from my neighbors — ${g.players[info.li].name} and ${g.players[info.ri].name}.`;
+    }
+    if (info.type==='fortuneteller') {
+      return `I'm the FT. Checked ${g.players[info.t1].name} & ${g.players[info.t2].name}: ${info.result?'YES':'no'}.`;
+    }
+    if (info.type==='washerwoman') {
+      return `I'm the Washerwoman. ${g.players[info.p1].name} or ${g.players[info.p2].name} is the ${info.role}.`;
+    }
+    return null;
+  };
+
+  if (!p1evil && !p2evil) {
+    // Both good: share info
+    const t1 = infoText(p1), t2 = infoText(p2);
+    if (t1) chats.push({ pid:p1id, to:p2.name, text:t1 });
+    if (t2) chats.push({ pid:p2id, to:p1.name, text:t2 });
+    if (chats.length > 0) {
+      chats.push({ pid:p2id, to:p1.name, text:rng([
+        `That's helpful. Aligning well with what I know.`,
+        `Good. Let's cross-reference publicly later.`,
+        `I'm leaning the same way. We should coordinate our votes.`,
+      ])});
+    }
+  } else if (p1evil && !p2evil) {
+    // Evil fishing for info
+    chats.push({ pid:p1id, to:p2.name, text:`What's your read so far? Anyone standing out?` });
+    const t2 = infoText(p2);
+    if (t2) {
+      chats.push({ pid:p2id, to:p1.name, text:t2 });
+      chats.push({ pid:p1id, to:p2.name, text:`Interesting. Thanks for trusting me with that.` });
+      // Evil learns who has info — boost suspicion on them
+      p1.privSusp[p2id] = Math.max(0, (p1.privSusp[p2id]||0) - 0.1); // trust them less (don't want to kill useful ally)
+    } else {
+      chats.push({ pid:p2id, to:p1.name, text:`Honestly not sure yet. Lots of claims, hard to verify.` });
+    }
+  } else if (!p1evil && p2evil) {
+    const t1 = infoText(p1);
+    if (t1) {
+      chats.push({ pid:p1id, to:p2.name, text:`I wanted to share this with you. ${t1}` });
+      chats.push({ pid:p2id, to:p1.name, text:`That's very useful, thank you. I'll keep it in mind.` });
+    } else {
+      chats.push({ pid:p1id, to:p2.name, text:`Who do you suspect? I'm trying to correlate what everyone knows.` });
+      const innocents = g.players.filter(p => !isEvil(p) && p.alive && p.id !== p1id && p.id !== p2id);
+      const redir = rng(innocents);
+      chats.push({ pid:p2id, to:p1.name, text:redir ? `Honestly, I keep looking at ${redir.name}.` : `Not sure yet.` });
+    }
+  } else {
+    // Both evil: coordinate
+    const innocents = g.players.filter(p => !isEvil(p) && p.alive);
+    const targ = rng(innocents);
+    chats.push({ pid:p1id, to:p2.name, text:`We should both push ${targ?.name||'them'} today. Agreed?` });
+    chats.push({ pid:p2id, to:p1.name, text:`Agreed. Don't overplay it.` });
+  }
+
+  return chats;
+}
+
+// ============================================================
+//  NOMINATIONS & VOTING
+// ============================================================
+
+function queueNominations(g) {
+  // Each nomination uses a mutable slot filled at execution time.
+  // Voter items and tally are queued NOW so Q order is correct.
+
+  qfn(() => {
+    if (g.winner) return;
+    propagateSuspicion(g);
+    addLog('sys', '— Nomination window —');
+  });
+  qd(400);
+
+  queueOneNom(g);  // nomination 1
+  queueOneNom(g);  // nomination 2
+
+  // End of day / transition to night
+  qfn(() => {
+    if (g.winner) return;
+    addLog('sys', g.execToday ? 'The day draws to a close.' : 'No consensus reached today. Night approaches…');
+    if (g.day >= 6) {
+      endGame(g, { w:'evil', reason:'The town lost track of time. Evil wins by attrition.' });
+    }
+  });
+  qd(800);
+  qfn(() => { if (!g.winner) queueNight(g); });
+}
+
+function queueOneNom(g) {
+  // slot.target = player object, filled when this nomination's qfn fires
+  const slot = { nominator: null, target: null, nom: null };
+
+  // Step 1: choose nominee
+  qfn(() => {
+    if (g.winner || g.execToday) return;
+    const result = pickNominee(g);
+    if (!result) return;
+    slot.nominator = result.nominator;
+    slot.target    = result.target;
+    slot.nom       = { nominator: result.nominator.id, target: result.target.id, yea: [], nay: [] };
+    g.nominations.push(slot.nom);
+    addLog('nom', `📢 <b>${slot.nominator.name}</b> nominates <b>${slot.target.name}</b>!`);
+    addLog('pub', `<span class="spk">${slot.nominator.name}</span>: "${applyT(T.nom_speech, slot.nominator.style, [slot.target.name])}"`);
+  });
+  qd(500);
+
+  // Step 2: one queued item per possible voter (checked alive at execute time)
+  g.players.forEach(voter => {
+    qfn(() => {
+      if (!slot.target || !voter.alive || voter.id === slot.target.id || g.winner) return;
+      const yes = decideVote(g, voter, slot.target);
+      if (yes) {
+        slot.nom.yea.push(voter.id);
+        addLog('vote yes', `  ✓ <b>${voter.name}</b>: ${applyT(T.vote_yes, voter.style, [slot.target.name])}`);
+      } else {
+        slot.nom.nay.push(voter.id);
+        addLog('vote no',  `  ✗ <b>${voter.name}</b>: ${applyT(T.vote_no,  voter.style, [slot.target.name])}`);
+      }
+    });
+    qd(360);
+  });
+
+  // Step 3: tally
+  qfn(() => {
+    if (!slot.target || g.winner) return;
+    const alive = living(g).length;
+    const threshold = Math.floor(alive / 2) + 1; // strictly more than half
+    const yea = slot.nom.yea.length;
+    addLog('nom', `Vote: <b>${yea}</b> for execution, ${slot.nom.nay.length} against. Need <b>${threshold}</b>.`);
+    if (yea >= threshold && !g.execToday) {
+      slot.nom.executed = true;
+      g.execToday = slot.target.id;
+      slot.target.alive = false;
+      addLog('exec', `⚖️ <b>${slot.target.name}</b> is executed! [${ROLES[slot.target.role].name}]`);
+      const win = checkWin(g);
+      if (win) endGame(g, win);
+    } else if (!g.execToday) {
+      addLog('sys', `${slot.target.name} is spared — not enough votes.`);
+    }
+  });
+  qd(500);
+}
+
+function pickNominee(g) {
+  const alreadyNominated   = g.nominations.map(n => n.target);
+  const alreadyNominator   = g.nominations.map(n => n.nominator); // each player nominates once
+  const nominators = shuffle(living(g).filter(p => !alreadyNominator.includes(p.id)));
+
+  for (const nominator of nominators) {
+    const candidates = g.players.filter(p =>
+      p.alive && p.id !== nominator.id && !alreadyNominated.includes(p.id)
+    );
+    if (!candidates.length) continue;
+
+    let target = null;
+    if (isEvil(nominator)) {
+      // Evil nominates whoever has the most info on them, or highest suspicion innocent
+      const withInfo = candidates.filter(p => !isEvil(p) && p.nightInfo.length > 0);
+      target = rng(withInfo.length ? withInfo : candidates.filter(p => !isEvil(p)));
+    } else {
+      // Good: nominate most suspected
+      const sorted = candidates
+        .sort((a,b) => (nominator.privSusp[b.id]||0)-(nominator.privSusp[a.id]||0));
+      const top = sorted[0];
+      if ((nominator.privSusp[top?.id]||0) > 0.3) target = top;
+    }
+
+    if (target) return { nominator, target };
+  }
+  return null; // nobody wants to nominate
+}
+
+function decideVote(g, voter, target) {
+  const voterSusp = (voter.privSusp[target.id]||0);
+
+  if (isEvil(voter)) {
+    // Evil votes to protect fellow evil, otherwise strategic
+    if (isEvil(target)) return false; // protect teammate
+    // Vote yes to execute innocents if it won't hurt evil long-term
+    return voterSusp > 0.2 || Math.random() < 0.3;
+  } else {
+    // Good: vote based on suspicion
+    if (voterSusp > 0.5) return true;
+    if (voterSusp > 0.3) return Math.random() < 0.7;
+    if (voterSusp > 0.15) return Math.random() < 0.4;
+    return Math.random() < 0.15; // baseline yes-vote chance
+  }
+}
+
+// ============================================================
+//  PUBLIC LOG HELPER
+// ============================================================
+
+function addPub(g, pid, text) {
+  const p = g.players[pid];
+  const evil = isEvil(p);
+  const roleTag = `[${ROLES[p.role].icon}${ROLES[p.role].name}]`;
+  const html = `<span class="spk">${p.name}</span> <span style="font-size:.68rem;color:var(--text-d)">${roleTag}</span> ${text}`;
+  const el = addLog(`pub${evil?' evil-spk':''}`, html, { speaker: p.name, isEvil: evil });
+  if (!g.recentChat) g.recentChat = [];
+  g.recentChat.push(`${p.name}: ${text}`);
+  if (g.recentChat.length > 8) g.recentChat.shift();
+  g.lastSpeakerPid = pid; // track for reactive speech
+  if (CONFIG.model !== 'template') {
+    const entry = GAME_LOG[GAME_LOG.length - 1];
+    enhancePubLLM(p, text, g, el, entry).catch(() => {});
+  }
+}
+
+// ============================================================
+//  GAME END
+// ============================================================
+
+function autoSaveGame(g) {
+  try {
+    const saved = JSON.parse(localStorage.getItem('botc-saved-games') || '[]');
+    const entry = {
+      id: g.gameId,
+      savedAt: new Date().toISOString(),
+      meta: { script: 'Trouble Brewing', players: g.players.length, winner: g.winner, winReason: g.winReason, day: g.day, night: g.night, phase: g.phase, model: CONFIG.model, inProgress: !g.winner },
+      players: g.players.map(p => ({ id: p.id, name: p.name, role: p.role, team: p.team, alive: p.alive, style: p.style, suspScore: p.suspScore, publicClaim: p.publicClaim })),
+      events: GAME_LOG.slice(),
+    };
+    const idx = saved.findIndex(s => s.id === g.gameId);
+    if (idx >= 0) saved.splice(idx, 1);
+    saved.unshift(entry);
+    while (saved.length > 30) saved.pop();
+    localStorage.setItem('botc-saved-games', JSON.stringify(saved));
+  } catch(e) { console.warn('Auto-save failed:', e); }
+}
+
+function endGame(g, win) {
+  g.winner = win.w;
+  g.winReason = win.reason;
+  logSpacer();
+  addLog('win', `🏆 ${win.reason}`);
+
+  // Reveal all roles
+  addLog('sys', '— Game over. All roles revealed: —');
+  g.players.forEach(p => {
+    const emoji = isEvil(p) ? '🔴' : '🔵';
+    addLog('sys', `${emoji} <b>${p.name}</b> was the ${ROLES[p.role].icon} ${ROLES[p.role].name} [${p.team}]${p.alive?'':' — dead'}`);
+  });
+
+  const overlay = document.getElementById('woverlay');
+  document.getElementById('wtitle').textContent = win.w === 'good' ? '🕊️ Good Wins!' : '😈 Evil Wins!';
+  document.getElementById('wtext').innerHTML = `
+    <b>${win.reason}</b><br><br>
+    ${g.players.map(p => `${isEvil(p)?'🔴':'🔵'} <b>${p.name}</b> — ${ROLES[p.role].name} ${p.alive?'(survived)':'(died)'}`).join('<br>')}
+  `;
+  overlay.classList.add('show');
+
+  autoSaveGame(g);
+  renderAll();
+}
+
+// ============================================================
+//  RENDERER
+// ============================================================
+
+function renderAll() {
+  renderPlayers();
+  renderSidebar();
+}
+
+function renderPlayers() {
+  const list = document.getElementById('plist');
+  // Keep header, replace player cards
+  const hdr = document.getElementById('plist-hdr');
+  list.innerHTML = '';
+  list.appendChild(hdr);
+
+  G.players.forEach(p => {
+    const card = document.createElement('div');
+    const teamCls = isEvil(p) ? 'evil-card' : 'good-card';
+    const aliveCls = p.alive ? 'alive-card' : 'dead-card';
+    card.className = `pcard ${teamCls} ${aliveCls}`;
+
+    const suspPct = Math.min(100, Math.round(p.suspScore * 100));
+    const badges = [];
+    if (p.poisoned)   badges.push(`<span class="tag tag-poison">☠ Poisoned</span>`);
+    if (p.protected)  badges.push(`<span class="tag tag-protect">🛡 Protected</span>`);
+    if (p.slayerUsed) badges.push(`<span class="tag tag-dead">🏹 Shot used</span>`);
+
+    card.innerHTML = `
+      <div class="pcard-dot"></div>
+      <div class="pcard-name">${p.name}</div>
+      <div class="pcard-role ${p.team}"><span class="ri">${ROLES[p.role].icon}</span><span class="rn">${ROLES[p.role].name}</span></div>
+      ${p.publicClaim && p.publicClaim !== p.role ? `<div class="pcard-claim">Claims: ${ROLES[p.publicClaim]?.name||p.publicClaim}</div>` : ''}
+      ${badges.length ? `<div class="pcard-tags">${badges.join('')}</div>` : ''}
+      <div class="pcard-susp"><div class="pcard-susp-bar" style="width:${suspPct}%"></div></div>
+    `;
+
+    list.appendChild(card);
+  });
+}
+
+function renderSidebar() {
+  const alive = living(G);
+  const evil  = evilLiving(G);
+  const good  = goodLiving(G);
+
+  document.getElementById('gstats').innerHTML = `
+    <div class="srow"><span class="sl">Day / Night</span><span class="sv">${G.day} / ${G.night}</span></div>
+    <div class="srow"><span class="sl">Living players</span><span class="sv">${alive.length} / ${G.players.length}</span></div>
+    <div class="srow"><span class="sl">Evil alive</span><span class="sv evil">${evil.length}</span></div>
+    <div class="srow"><span class="sl">Good alive</span><span class="sv good">${good.length}</span></div>
+    <div class="srow"><span class="sl">Phase</span><span class="sv">${G.phase}</span></div>
+    <div class="srow"><span class="sl">FT red herring</span><span class="sv">${G.players[G.ftRH]?.name}</span></div>
+  `;
+
+  const rleg = document.getElementById('rleg');
+  rleg.innerHTML = Object.entries(ROLES).map(([k,r]) => {
+    const p = G.players.find(x => x.role === k);
+    if (!p) return '';
+    return `<div class="rl-row"><span class="rl-icon">${r.icon}</span><span class="rl-name">${p.name}</span><span class="rl-team ${r.team}">${r.team}</span></div>`;
+  }).join('');
+}
+
+// ============================================================
+//  CONTROLS
+// ============================================================
+
+function setSpeed(s) {
+  SIM_SPEED = s;
+  ['s05','s1','s2','s4'].forEach(id => document.getElementById(id).classList.remove('on'));
+  const map = {0.5:'s05',1:'s1',2:'s2',4:'s4'};
+  if (map[s]) document.getElementById(map[s]).classList.add('on');
+}
+
+function togglePause() {
+  SIM_PAUSED = !SIM_PAUSED;
+  document.getElementById('pbtn').textContent = SIM_PAUSED ? '▶ Resume' : '⏸ Pause';
+}
+
+function restartGame() {
+  // Clear
+  Q = [];
+  clearTimeout(SIM_TIMER);
+  SIM_TIMER = null;
+  SIM_PAUSED = false;
+  document.getElementById('pbtn').textContent = '⏸ Pause';
+  document.getElementById('log').innerHTML = '';
+  document.getElementById('woverlay').classList.remove('show');
+
+  GAME_LOG = [];
+  G = mkGame();
+  renderAll();
+
+  const modelLabel = CONFIG.model === 'template' ? 'template AI' : CONFIG.model;
+  addLog('sys', `⛪ New game started. Script: Trouble Brewing. ${G.players.length} AI players. Model: ${modelLabel}. Spectator mode.`);
+  addLog('sys', `Players: ${G.players.map(p=>p.name).join(', ')}`);
+  addLog('sys', `Fortune Teller red herring: ${G.players[G.ftRH].name} (always pings YES to FT — spectator only!)`);
+  logSpacer();
+
+  queueNight(G);
+  startSim();
+}
+
+// ============================================================
+//  TEST API
+// ============================================================
+
+window.render_game_to_text = () => {
+  if (!G) return 'No game in progress.';
+  const lines = [
+    `=== BLOOD ON THE CLOCKTOWER — GAME STATE ===`,
+    `Day ${G.day} / Night ${G.night} | Phase: ${G.phase}`,
+    `FT Red Herring: ${G.players[G.ftRH]?.name}`,
+    `Winner: ${G.winner || 'none yet'}`,
+    ``,
+    `PLAYERS:`,
+    ...G.players.map(p =>
+      `  ${p.name.padEnd(6)} | ${ROLES[p.role].name.padEnd(15)} | ${p.team.padEnd(10)} | ${p.alive?'alive':'dead'} | suspicion:${(p.suspScore*100).toFixed(0)}% | claim:${p.publicClaim||'-'}`
+    ),
+    ``,
+    `NOMINATIONS TODAY: ${G.nominations.map(n=>`${G.players[n.nominator].name}→${G.players[n.target].name}(${n.yea?.length||0}Y/${n.nay?.length||0}N)${n.executed?'✓':''}`).join(', ')||'none'}`,
+  ];
+  return lines.join('\n');
+};
+
+window.startGame = (config) => {
+  restartGame();
+};
+
+window.performMove = (move) => {
+  return { error: 'Full AI simulation — no manual moves accepted. Use startGame() to restart.' };
+};
+
+// ============================================================
+//  INIT
+// ============================================================
+
+document.addEventListener('DOMContentLoaded', () => {
+  restartGame();
+});
+</script>
+</body>
+</html>
